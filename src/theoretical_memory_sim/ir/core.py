@@ -59,6 +59,20 @@ class TensorRole(str, Enum):
     OUTPUT = "output"
 
 
+class ScopeKind(str, Enum):
+    CUSTOM_AUTOGRAD = "custom_autograd"
+
+
+class RetentionKind(str, Enum):
+    SCOPE_LOCAL = "scope_local"
+    AUTOGRAD_CONTEXT = "autograd_context"
+
+
+class RetainUntil(str, Enum):
+    SCOPE_EXIT = "scope_exit"
+    BACKWARD = "backward"
+
+
 @dataclass(frozen=True)
 class OperatorKey:
     """Stable lookup key for a primitive/function backward-save rule."""
@@ -129,6 +143,34 @@ class OpSpec:
             raise ValueError(f"op {self.id!r} must have at least one output")
 
 
+@dataclass(frozen=True)
+class ScopeSpec:
+    id: str
+    name: str
+    kind: ScopeKind
+    parent_id: str | None
+    first_op_id: str
+    last_op_id: str
+
+    def __post_init__(self) -> None:
+        if not self.id or not self.name:
+            raise ValueError("scope id and name must be non-empty")
+        if not self.first_op_id or not self.last_op_id:
+            raise ValueError("scope op boundaries must be non-empty")
+
+
+@dataclass(frozen=True)
+class TensorRetention:
+    tensor_id: str
+    scope_id: str
+    kind: RetentionKind
+    retain_until: RetainUntil
+
+    def __post_init__(self) -> None:
+        if not self.tensor_id or not self.scope_id:
+            raise ValueError("retention tensor and scope ids must be non-empty")
+
+
 class GraphValidationError(ValueError):
     """Raised when a graph violates a structural IR invariant."""
 
@@ -142,6 +184,8 @@ class GraphIR:
     ops: tuple[OpSpec, ...]
     inputs: tuple[str, ...]
     outputs: tuple[str, ...]
+    scopes: tuple[ScopeSpec, ...] = ()
+    retentions: tuple[TensorRetention, ...] = ()
 
     def __post_init__(self) -> None:
         validate_graph(self)
@@ -224,3 +268,74 @@ def validate_graph(graph: GraphIR) -> None:
         raise GraphValidationError(
             f"graph outputs are unavailable: {sorted(unavailable_outputs)}"
         )
+
+    op_positions = {op.id: index for index, op in enumerate(graph.ops)}
+    producer_positions = {
+        tensor_id: op_positions[op.id]
+        for op in graph.ops
+        for tensor_id in op.outputs
+    }
+    scopes: dict[str, ScopeSpec] = {}
+    for scope in graph.scopes:
+        if scope.id in scopes:
+            raise GraphValidationError(f"duplicate scope id {scope.id!r}")
+        if scope.first_op_id not in op_positions:
+            raise GraphValidationError(
+                f"scope {scope.id!r} has unknown first op {scope.first_op_id!r}"
+            )
+        if scope.last_op_id not in op_positions:
+            raise GraphValidationError(
+                f"scope {scope.id!r} has unknown last op {scope.last_op_id!r}"
+            )
+        if op_positions[scope.first_op_id] > op_positions[scope.last_op_id]:
+            raise GraphValidationError(
+                f"scope {scope.id!r} has reversed op boundaries"
+            )
+        scopes[scope.id] = scope
+    for scope in graph.scopes:
+        if scope.parent_id is None:
+            continue
+        if scope.parent_id not in scopes:
+            raise GraphValidationError(
+                f"scope {scope.id!r} has unknown parent {scope.parent_id!r}"
+            )
+        parent = scopes[scope.parent_id]
+        if (
+            op_positions[parent.first_op_id]
+            > op_positions[scope.first_op_id]
+            or op_positions[parent.last_op_id]
+            < op_positions[scope.last_op_id]
+        ):
+            raise GraphValidationError(
+                f"scope {scope.id!r} lies outside its parent boundaries"
+            )
+    seen_retentions: set[TensorRetention] = set()
+    for retention in graph.retentions:
+        if retention in seen_retentions:
+            raise GraphValidationError(
+                f"duplicate tensor retention {retention!r}"
+            )
+        seen_retentions.add(retention)
+        if retention.tensor_id not in tensors:
+            raise GraphValidationError(
+                f"retention references unknown tensor {retention.tensor_id!r}"
+            )
+        if retention.scope_id not in scopes:
+            raise GraphValidationError(
+                f"retention references unknown scope {retention.scope_id!r}"
+            )
+        expected_until = {
+            RetentionKind.SCOPE_LOCAL: RetainUntil.SCOPE_EXIT,
+            RetentionKind.AUTOGRAD_CONTEXT: RetainUntil.BACKWARD,
+        }[retention.kind]
+        if retention.retain_until is not expected_until:
+            raise GraphValidationError(
+                f"retention kind {retention.kind.value!r} must retain until "
+                f"{expected_until.value!r}"
+            )
+        producer_position = producer_positions.get(retention.tensor_id, -1)
+        if producer_position > op_positions[scopes[retention.scope_id].last_op_id]:
+            raise GraphValidationError(
+                f"retention references tensor {retention.tensor_id!r} "
+                "produced after its scope exits"
+            )

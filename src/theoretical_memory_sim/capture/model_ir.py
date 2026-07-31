@@ -24,6 +24,11 @@ from theoretical_memory_sim.ir import (
     OperatorKey,
     OperatorRuleRegistry,
     OpSpec,
+    RetainUntil,
+    RetentionKind,
+    ScopeKind,
+    ScopeSpec,
+    TensorRetention,
     TensorRole,
     TensorSpec,
     simulate_forward_liveness,
@@ -88,6 +93,14 @@ class _SavedRaw:
     dtype: DType
 
 
+@dataclass(frozen=True)
+class _PendingFunctionAlias:
+    pointer: int
+    shape: tuple[int, ...]
+    dtype: DType
+    tensor_id: str
+
+
 @dataclass
 class _PendingCall:
     operator: OperatorKey
@@ -97,6 +110,18 @@ class _PendingCall:
     input_ids: tuple[str, ...]
     scope: tuple[str, ...]
     saved: list[_SavedRaw]
+
+
+@dataclass
+class _ActiveFunctionScope:
+    scope_id: str
+    name: str
+    parent_id: str | None
+    first_op_index: int
+    forward_code: Any
+    context: Any
+    local_tensor_ids: set[str]
+    context_tensor_ids: set[str]
 
 
 Resolver = Callable[
@@ -586,19 +611,30 @@ def _mindspore_targets() -> tuple[_Target, ...]:
 class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"]):
     """Capture one eager model execution and its saved-tensor events."""
 
-    def __init__(self, name: str, root_cell: Any | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        root_cell: Any | None = None,
+        op_observer: Callable[[CapturedOp], None] | None = None,
+    ) -> None:
         if not name:
             raise ValueError("capture name must be non-empty")
         self.name = name
         self._root_cell = root_cell
+        self._op_observer = op_observer
         self._tensor_counter = 0
         self._op_counter = 0
+        self._scope_counter = 0
         self._bindings: dict[int, _TensorBinding] = {}
+        self._pending_function_aliases: list[_PendingFunctionAlias] = []
         self._tensors: list[TensorSpec] = []
         self._tensor_index: dict[str, int] = {}
         self._graph_inputs: list[str] = []
         self._registered: dict[int, tuple[str, TensorRole]] = {}
         self._captured_ops: list[CapturedOp] = []
+        self._function_scopes: list[ScopeSpec] = []
+        self._retentions: list[TensorRetention] = []
+        self._active_function_scopes: list[_ActiveFunctionScope] = []
         self._pending_stack: list[_PendingCall] = []
         self._scope: list[str] = []
         self._unowned_saved: list[_SavedRaw] = []
@@ -628,6 +664,7 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
         self._active = True
         self._install_operator_patches()
         self._install_cell_scope_patch()
+        self._install_autograd_function_patches()
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
@@ -637,6 +674,8 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
         self._active = False
         if self._pending_stack:
             raise CaptureError("operator call stack became unbalanced")
+        if self._active_function_scopes:
+            raise CaptureError("custom autograd scope stack became unbalanced")
         return None
 
     def observe_saved_tensor(self, tensor: Any) -> None:
@@ -675,6 +714,8 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
             ops=tuple(captured.spec for captured in self._captured_ops),
             inputs=tuple(self._graph_inputs),
             outputs=output_ids,
+            scopes=tuple(self._function_scopes),
+            retentions=tuple(dict.fromkeys(self._retentions)),
         )
 
     def validate(
@@ -736,10 +777,16 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
                         .id
                     )
 
+        persistent_storage_ids = {
+            tensor.effective_storage_id
+            for tensor in graph.tensors
+            if tensor.role in {TensorRole.PARAMETER, TensorRole.CONSTANT}
+        }
         persistent = {
             tensor.id
             for tensor in graph.tensors
             if tensor.role in {TensorRole.PARAMETER, TensorRole.CONSTANT}
+            or tensor.effective_storage_id in persistent_storage_ids
         }
         predicted -= persistent
         actual -= persistent
@@ -773,12 +820,49 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
         run_op_counts = Counter(
             captured.run_op_name for captured in validation.captured_ops
         )
+        persistent_roles = {TensorRole.PARAMETER, TensorRole.CONSTANT}
+        tensor_by_id = {tensor.id: tensor for tensor in graph.tensors}
+        persistent_storage_ids = {
+            tensor.effective_storage_id
+            for tensor in graph.tensors
+            if tensor.role in persistent_roles
+        }
+        context_retained = {
+            retention.tensor_id
+            for retention in graph.retentions
+            if retention.kind is RetentionKind.AUTOGRAD_CONTEXT
+            and tensor_by_id[retention.tensor_id].role not in persistent_roles
+            and tensor_by_id[retention.tensor_id].effective_storage_id
+            not in persistent_storage_ids
+        }
+        modeled_backward_retained = (
+            set(validation.predicted_saved_tensor_ids) | context_retained
+        )
+        retained_storages = {
+            tensor_by_id[tensor_id].effective_storage_id:
+            tensor_by_id[tensor_id].effective_storage_nbytes
+            for tensor_id in modeled_backward_retained
+            if tensor_id in tensor_by_id
+            and tensor_by_id[tensor_id].role not in persistent_roles
+            and tensor_by_id[tensor_id].effective_storage_id
+            not in persistent_storage_ids
+        }
         return {
             "graph": graph_to_dict(graph),
             "tensor_count": len(graph.tensors),
             "op_count": len(graph.ops),
             "graph_input_count": len(graph.inputs),
             "graph_output_count": len(graph.outputs),
+            "scope_count": len(graph.scopes),
+            "retention_count": len(graph.retentions),
+            "scope_local_retention_count": sum(
+                retention.kind is RetentionKind.SCOPE_LOCAL
+                for retention in graph.retentions
+            ),
+            "autograd_context_retention_count": sum(
+                retention.kind is RetentionKind.AUTOGRAD_CONTEXT
+                for retention in graph.retentions
+            ),
             "operator_counts": dict(operator_counts),
             "run_op_counts": dict(run_op_counts),
             "actual_saved_activation_count": len(
@@ -786,6 +870,18 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
             ),
             "predicted_saved_activation_count": len(
                 validation.predicted_saved_tensor_ids
+            ),
+            "hook_observed_saved_activation_count": len(
+                validation.actual_saved_tensor_ids
+            ),
+            "custom_autograd_context_retained_activation_count": len(
+                context_retained
+            ),
+            "modeled_backward_retained_activation_count": len(
+                modeled_backward_retained
+            ),
+            "modeled_backward_retained_storage_bytes": sum(
+                retained_storages.values()
             ),
             "saved_tensor_sets_match": validation.saved_tensor_sets_match,
             "fallback_rule_mismatch_count": len(
@@ -842,6 +938,71 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
 
         self._patch(ms.nn.Cell, "__call__", traced_cell)
 
+    def _install_autograd_function_patches(self) -> None:
+        from mindspore.common._grad_function import _Function
+
+        pending = list(_Function.__subclasses__())
+        subclasses: list[type[Any]] = []
+        while pending:
+            subclass = pending.pop()
+            subclasses.append(subclass)
+            pending.extend(subclass.__subclasses__())
+
+        for subclass in subclasses:
+            descriptor = subclass.__dict__.get("forward")
+            if descriptor is None:
+                continue
+            original = (
+                descriptor.__func__
+                if isinstance(descriptor, (staticmethod, classmethod))
+                else descriptor
+            )
+            if not callable(original):
+                continue
+
+            @wraps(original)
+            def traced_forward(
+                context: Any,
+                *args: Any,
+                __original: Callable[..., Any] = original,
+                __subclass: type[Any] = subclass,
+                **kwargs: Any,
+            ) -> Any:
+                active = _ActiveFunctionScope(
+                    scope_id=f"scope{self._scope_counter:04d}",
+                    name=f"{__subclass.__module__}.{__subclass.__qualname__}",
+                    parent_id=(
+                        self._active_function_scopes[-1].scope_id
+                        if self._active_function_scopes
+                        else None
+                    ),
+                    first_op_index=len(self._captured_ops),
+                    forward_code=getattr(__original, "__code__", None),
+                    context=context,
+                    local_tensor_ids=set(),
+                    context_tensor_ids=set(),
+                )
+                self._scope_counter += 1
+                self._active_function_scopes.append(active)
+                try:
+                    result = __original(context, *args, **kwargs)
+                    self._observe_context_references(active)
+                    self._remember_function_outputs(result)
+                    return result
+                finally:
+                    popped = self._active_function_scopes.pop()
+                    if popped is not active:
+                        raise CaptureError(
+                            "custom autograd scope stack became unbalanced"
+                        )
+                    self._finish_function_scope(active)
+
+            self._patch_descriptor(
+                subclass,
+                "forward",
+                staticmethod(traced_forward),
+            )
+
     def _replace_module_aliases(self, original: Any, replacement: Any) -> None:
         for module_name, module in tuple(sys.modules.items()):
             if not module_name.startswith(("mindspore", "mindformers")):
@@ -873,6 +1034,20 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
         original = getattr(owner, attribute)
         if original is replacement:
             return
+        self._patches.append((owner, attribute, original))
+        setattr(owner, attribute, replacement)
+
+    def _patch_descriptor(
+        self,
+        owner: type[Any],
+        attribute: str,
+        replacement: Any,
+    ) -> None:
+        original = owner.__dict__.get(attribute)
+        if original is None:
+            raise CaptureError(
+                f"cannot patch missing descriptor {owner.__name__}.{attribute}"
+            )
         self._patches.append((owner, attribute, original))
         setattr(owner, attribute, replacement)
 
@@ -971,14 +1146,105 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
                 if observation.tensor_id is not None
             ),
         )
-        self._captured_ops.append(
-            CapturedOp(
-                spec=spec,
-                source=pending.source,
-                run_op_name=pending.run_op_name,
-                scope=pending.scope,
-                saved_tensors=tuple(saved),
+        captured = CapturedOp(
+            spec=spec,
+            source=pending.source,
+            run_op_name=pending.run_op_name,
+            scope=pending.scope,
+            saved_tensors=tuple(saved),
+        )
+        self._captured_ops.append(captured)
+        self._observe_active_function_references()
+        if self._op_observer is not None:
+            self._op_observer(captured)
+
+    def _observe_active_function_references(self) -> None:
+        if not self._active_function_scopes:
+            return
+        frames: dict[Any, Any] = {}
+        frame = sys._getframe(1)
+        while frame is not None:
+            frames.setdefault(frame.f_code, frame)
+            frame = frame.f_back
+        for active in self._active_function_scopes:
+            function_frame = frames.get(active.forward_code)
+            if function_frame is not None:
+                for value in function_frame.f_locals.values():
+                    if value is active.context:
+                        continue
+                    active.local_tensor_ids.update(
+                        self._tensor_ids_in_value(value)
+                    )
+            self._observe_context_references(active)
+
+    def _observe_context_references(
+        self,
+        active: _ActiveFunctionScope,
+    ) -> None:
+        try:
+            values = vars(active.context).values()
+        except TypeError:
+            values = ()
+        for value in values:
+            active.context_tensor_ids.update(
+                self._tensor_ids_in_value(value)
             )
+
+    def _tensor_ids_in_value(self, value: Any) -> set[str]:
+        return {
+            self._current_tensor_id(tensor)
+            for tensor in _flatten_tensors(value)
+        }
+
+    def _remember_function_outputs(self, value: Any) -> None:
+        for tensor in _flatten_tensors(value):
+            pointer = _pointer(tensor)
+            if pointer == 0:
+                continue
+            self._pending_function_aliases.append(
+                _PendingFunctionAlias(
+                    pointer=pointer,
+                    shape=tuple(int(dim) for dim in tensor.shape),
+                    dtype=_dtype(tensor.dtype),
+                    tensor_id=self._current_tensor_id(tensor),
+                )
+            )
+
+    def _finish_function_scope(
+        self,
+        active: _ActiveFunctionScope,
+    ) -> None:
+        if len(self._captured_ops) == active.first_op_index:
+            return
+        first = self._captured_ops[active.first_op_index].spec.id
+        last = self._captured_ops[-1].spec.id
+        self._function_scopes.append(
+            ScopeSpec(
+                id=active.scope_id,
+                name=active.name,
+                kind=ScopeKind.CUSTOM_AUTOGRAD,
+                parent_id=active.parent_id,
+                first_op_id=first,
+                last_op_id=last,
+            )
+        )
+        self._retentions.extend(
+            TensorRetention(
+                tensor_id=tensor_id,
+                scope_id=active.scope_id,
+                kind=RetentionKind.SCOPE_LOCAL,
+                retain_until=RetainUntil.SCOPE_EXIT,
+            )
+            for tensor_id in sorted(active.local_tensor_ids)
+        )
+        self._retentions.extend(
+            TensorRetention(
+                tensor_id=tensor_id,
+                scope_id=active.scope_id,
+                kind=RetentionKind.AUTOGRAD_CONTEXT,
+                retain_until=RetainUntil.BACKWARD,
+            )
+            for tensor_id in sorted(active.context_tensor_ids)
         )
 
     def _bind_eliminated_outputs(
@@ -1055,6 +1321,15 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
             name, role = registered
             tensor_id = self._unique_external_id(role.value, name)
         else:
+            alias = self._take_function_output_alias(tensor)
+            if alias is None:
+                alias = self._find_live_tensor_alias(tensor)
+            if alias is not None:
+                self._bindings[object_id] = _TensorBinding(
+                    _weak_reference(tensor),
+                    alias,
+                )
+                return alias
             import mindspore as ms
 
             is_parameter = isinstance(tensor, ms.Parameter)
@@ -1097,6 +1372,44 @@ class MindSporeModelIRCapture(AbstractContextManager["MindSporeModelIRCapture"])
             tensor_id,
         )
         return tensor_id
+
+    def _take_function_output_alias(self, tensor: Any) -> str | None:
+        pointer = _pointer(tensor)
+        if pointer == 0:
+            return None
+        shape = tuple(int(dim) for dim in tensor.shape)
+        dtype = _dtype(tensor.dtype)
+        for index in range(len(self._pending_function_aliases) - 1, -1, -1):
+            alias = self._pending_function_aliases[index]
+            if (
+                alias.pointer == pointer
+                and alias.shape == shape
+                and alias.dtype is dtype
+            ):
+                self._pending_function_aliases.pop(index)
+                return alias.tensor_id
+        return None
+
+    def _find_live_tensor_alias(self, tensor: Any) -> str | None:
+        pointer = _pointer(tensor)
+        if pointer == 0:
+            return None
+        shape = tuple(int(dim) for dim in tensor.shape)
+        dtype = tensor.dtype
+        seen: set[str] = set()
+        for binding in self._bindings.values():
+            if binding.tensor_id in seen:
+                continue
+            seen.add(binding.tensor_id)
+            existing = binding.reference()
+            if (
+                existing is not None
+                and _pointer(existing) == pointer
+                and tuple(int(dim) for dim in existing.shape) == shape
+                and existing.dtype == dtype
+            ):
+                return binding.tensor_id
+        return None
 
     def _new_output_tensor(
         self,
@@ -1245,6 +1558,21 @@ def graph_to_dict(graph: GraphIR) -> dict[str, Any]:
         ],
         "inputs": list(graph.inputs),
         "outputs": list(graph.outputs),
+        "scopes": [
+            {
+                **asdict(scope),
+                "kind": scope.kind.value,
+            }
+            for scope in graph.scopes
+        ],
+        "retentions": [
+            {
+                **asdict(retention),
+                "kind": retention.kind.value,
+                "retain_until": retention.retain_until.value,
+            }
+            for retention in graph.retentions
+        ],
     }
 
 

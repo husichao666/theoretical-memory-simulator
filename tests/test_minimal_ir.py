@@ -16,10 +16,15 @@ from theoretical_memory_sim.ir import (
     OperatorKey,
     OpSpec,
     OperatorRuleRegistry,
+    RetainUntil,
+    RetentionKind,
     SaveSource,
+    ScopeKind,
+    ScopeSpec,
     ShapeDimension,
     ShapeDimensionReference,
     TensorRole,
+    TensorRetention,
     TensorSpec,
     simulate_forward_liveness,
 )
@@ -171,6 +176,135 @@ def test_view_tensors_share_one_storage_allocation():
     )
 
     assert result.peak_activation_bytes == 32
+
+
+def test_parameter_view_storage_is_not_counted_as_activation():
+    graph = GraphIR(
+        name="parameter-view-storage",
+        tensors=(
+            _tensor(
+                "weight",
+                role=TensorRole.PARAMETER,
+                shape=(4, 2),
+                storage_id="storage:weight",
+                storage_nbytes=32,
+            ),
+            _tensor(
+                "weight_view",
+                role=TensorRole.OUTPUT,
+                shape=(2, 4),
+                storage_id="storage:weight",
+                storage_nbytes=32,
+            ),
+        ),
+        ops=(
+            OpSpec(
+                "reshape",
+                OperatorKey("mindspore", "mint.reshape"),
+                ("weight",),
+                ("weight_view",),
+            ),
+        ),
+        inputs=("weight",),
+        outputs=("weight_view",),
+    )
+
+    result = simulate_forward_liveness(
+        graph,
+        build_mindspore_operator_registry(),
+    )
+
+    assert result.peak_activation_bytes == 0
+
+
+def test_scope_local_retention_delays_release_until_after_scope_exit():
+    graph = GraphIR(
+        name="scope-retention",
+        tensors=(
+            _tensor("x", role=TensorRole.INPUT),
+            _tensor("bias", role=TensorRole.PARAMETER),
+            _tensor("t1"),
+            _tensor("t2"),
+            _tensor("y", role=TensorRole.OUTPUT),
+        ),
+        ops=(
+            OpSpec("inside-0", MINT_ADD, ("x", "bias"), ("t1",)),
+            OpSpec("inside-1", MINT_ADD, ("t1", "bias"), ("t2",)),
+            OpSpec("outside", MINT_ADD, ("t2", "bias"), ("y",)),
+        ),
+        inputs=("x", "bias"),
+        outputs=("y",),
+        scopes=(
+            ScopeSpec(
+                "scope0",
+                "custom.Function",
+                ScopeKind.CUSTOM_AUTOGRAD,
+                None,
+                "inside-0",
+                "inside-1",
+            ),
+        ),
+        retentions=(
+            TensorRetention(
+                "t1",
+                "scope0",
+                RetentionKind.SCOPE_LOCAL,
+                RetainUntil.SCOPE_EXIT,
+            ),
+        ),
+    )
+
+    result = simulate_forward_liveness(
+        graph,
+        build_mindspore_operator_registry(),
+    )
+
+    assert "t1" in result.snapshots[0].live_after
+    assert "t1" in result.snapshots[1].released
+    assert "t1" not in result.snapshots[2].live_after
+
+
+def test_autograd_context_retention_keeps_tensor_through_forward():
+    graph = GraphIR(
+        name="context-retention",
+        tensors=(
+            _tensor("x", role=TensorRole.INPUT),
+            _tensor("bias", role=TensorRole.PARAMETER),
+            _tensor("t1"),
+            _tensor("y", role=TensorRole.OUTPUT),
+        ),
+        ops=(
+            OpSpec("inside", MINT_ADD, ("x", "bias"), ("t1",)),
+            OpSpec("outside", MINT_ADD, ("t1", "bias"), ("y",)),
+        ),
+        inputs=("x", "bias"),
+        outputs=("y",),
+        scopes=(
+            ScopeSpec(
+                "scope0",
+                "custom.Function",
+                ScopeKind.CUSTOM_AUTOGRAD,
+                None,
+                "inside",
+                "inside",
+            ),
+        ),
+        retentions=(
+            TensorRetention(
+                "x",
+                "scope0",
+                RetentionKind.AUTOGRAD_CONTEXT,
+                RetainUntil.BACKWARD,
+            ),
+        ),
+    )
+
+    result = simulate_forward_liveness(
+        graph,
+        build_mindspore_operator_registry(),
+    )
+
+    assert "x" in result.snapshots[-1].live_after
 
 
 def test_runtime_saved_tensor_observation_overrides_static_rule():

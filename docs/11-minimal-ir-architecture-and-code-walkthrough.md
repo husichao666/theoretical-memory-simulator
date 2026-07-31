@@ -5,7 +5,7 @@
 
 读完后应该能回答四个问题：
 
-1. 最小 IR 为什么只需要 `TensorSpec`、`OpSpec` 和 `GraphIR`？
+1. 最小数据流为什么以 `TensorSpec`、`OpSpec` 和 `GraphIR` 为主干？
 2. 为什么“反向需要保存什么”不应该写死在图节点里？
 3. 真实 MindFormers 算子如何变成可复查的保存规则？
 4. 前向执行到某个算子后，模拟器如何判断哪些激活可以释放？
@@ -18,7 +18,7 @@ IR 是 **Intermediate Representation（中间表示）**。在这里，它不是
 
 > 用普通数据结构描述一张计算图，使后续程序不运行模型，也能分析张量依赖和内存生命周期。
 
-计算图中只有两种核心对象：
+计算数据流中只有两种核心对象：
 
 - **Tensor**：数据，以及它占用多少字节；
 - **Op**：计算步骤，说明读取哪些 Tensor、产生哪些 Tensor。
@@ -53,16 +53,23 @@ bias┘                ├── Add ──> t2 ──> SiLU ──> y
 
 理解当前实现时，可以按职责从下往上分成三层：
 
-1. **IR 数据结构层**：描述 Tensor、Op 和 Graph；
+1. **IR 数据结构层**：描述 Tensor、Op、作用域、保留关系和 Graph；
 2. **算子知识层**：描述不同框架的算子为了反向保存什么；
 3. **生命周期分析层**：结合图依赖与算子规则，计算分配、保留和释放。
 
 ### 2.1 第一层：IR 数据结构
 
-这是整个模拟器的地基。`GraphIR` 是聚合根，持有完整的 `TensorSpec` 表和有序 `OpSpec` 表；
-`TensorSpec`、`OpSpec` 再分别依赖更小的值对象。
+这是整个模拟器的地基。`GraphIR` 是聚合根，持有完整的 `TensorSpec` 表和有序
+`OpSpec` 表；图中还可附带 `ScopeSpec` 和 `TensorRetention`，表达不能由 primitive
+数据依赖本身推出的生命周期约束。
 
 ![最小 IR 数据结构关系](assets/minimal-ir-data-structure.svg)
+
+上图先展示最常用的数据流主干。完整字段还包括：
+
+- `GraphIR.scopes: tuple[ScopeSpec, ...]`：一段有起止算子的结构边界；
+- `GraphIR.retentions: tuple[TensorRetention, ...]`：Tensor 因局部变量或 autograd
+  context 被保留到作用域退出或 backward。
 
 图中需要特别注意两种关系：
 
@@ -89,7 +96,8 @@ MindFormers 适配层负责提供具体规则，真实算子探针和 JSON fixtu
 - 第一层的 `GraphIR`；
 - 第二层的 `OperatorRuleRegistry`。
 
-它按 `GraphIR.ops` 顺序扫描，生成每个 Op 的 `ForwardSnapshot`。
+它按 `GraphIR.ops` 顺序扫描，同时读取 `GraphIR.retentions`，生成每个 Op 的
+`ForwardSnapshot`。
 
 这一层没有额外的分析器类，核心是函数 `simulate_forward_liveness()`。因此这里使用
 **UML 依赖与结果模型图**，表达两个输入、调用期间的局部状态，以及返回对象的组成：
@@ -98,7 +106,8 @@ MindFormers 适配层负责提供具体规则，真实算子探针和 JSON fixtu
 
 三层之间的核心关系可以概括为：
 
-> Graph 决定数据依赖，Rule 决定反向要保留什么，Liveness 决定其他张量何时释放。
+> Graph 决定数据依赖，Rule 决定 primitive 为反向保存什么，Retention 补充作用域
+> 与 ctx 引用，Liveness 决定其他张量何时释放。
 
 ### 2.4 三层分别落到哪些目录
 
@@ -106,7 +115,7 @@ MindFormers 适配层负责提供具体规则，真实算子探针和 JSON fixtu
 src/theoretical_memory_sim/
 │
 ├── ir/                              # 框架无关核心
-│   ├── core.py                      # TensorSpec / OpSpec / GraphIR
+│   ├── core.py                      # Tensor / Op / Scope / Retention / Graph
 │   ├── operator_rules.py            # 通用保存规则与注册表
 │   └── liveness.py                  # 前向生命周期扫描
 │
@@ -114,6 +123,7 @@ src/theoretical_memory_sim/
 │   └── mindformers.py               # MindFormers 具体规则包
 │
 └── capture/
+    ├── model_ir.py                  # 捕获完整图、作用域和保留关系
     └── operator_probe.py            # 真实运行算子，采集保存行为
 
 tests/
@@ -797,7 +807,9 @@ API、47 类 PyNative frontend task 和 51 类 RunOp 都已完成严格目录闭
 
 这些边界不妨碍当前闭环回答最初的问题：
 
-> 仅靠最小 GraphIR 和算子保存规则，已经可以模拟前向执行中哪些逻辑激活被创建、哪些能释放、哪些必须为反向保留。
+> 最小 GraphIR、算子保存规则和显式 TensorRetention 已经可以模拟前向执行中哪些
+> 逻辑激活被创建、哪些能释放、哪些因 primitive、Python 局部变量或 autograd ctx
+> 必须继续保留。
 
 ---
 

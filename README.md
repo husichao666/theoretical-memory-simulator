@@ -92,7 +92,10 @@ GraphIR
 - Cell 仅用于调用栈归属诊断，不进入规则库和内存计算；
 - 从真实 MindFormers PyNative 模型自动捕获完整 `GraphIR`；
 - view/alias 和 mutation SSA 版本共享 Storage，按唯一 Storage 计算前向峰值；
-- 真实模型捕获到的 92 个反向保存激活与模拟结果逐 Tensor 一致。
+- 真实模型捕获到的 80 个非持久、hook 可见反向保存激活与模拟结果逐 Tensor 一致；
+- 用 `ScopeSpec + TensorRetention` 表达自定义反向函数的局部变量和 `ctx` 生命周期。
+- 64 GiB 卡放大复测中，IR 与 Ascend 逐算子 allocated-memory 曲线相关系数为
+  0.99995，activation 峰值误差约 1.29%。
 
 运行测试：
 

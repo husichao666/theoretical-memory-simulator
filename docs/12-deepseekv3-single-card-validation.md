@@ -132,9 +132,9 @@ storage 去重。
 | 最大 allocated / reserved | 40,859,648 / 44,040,192 bytes |
 | 运行后 allocated / reserved | 5,842,432 / 44,040,192 bytes |
 
-这些数值包含完整两层模型、算子 workspace、框架运行时与 allocator 行为，而且 hook
-会把保存内容转存到 host NumPy；它们只用于确认真实执行和观测环境，不能作为当前 IR
-的理论峰值基准。
+这些数值包含完整两层模型、算子 workspace、框架运行时与 allocator 行为。当前 hook
+直接保留设备 Tensor，以便逐算子曲线反映真实激活驻留；这些物理数值仍不能直接当作
+IR 的纯逻辑峰值。
 
 ### 4.3 算子规则逐条回归
 
@@ -284,16 +284,24 @@ GraphIR 时生成新的 SSA Tensor ID，但共享原 Storage。3 类内部事件
 
 | 指标 | 结果 |
 |---|---:|
-| `OpSpec` | 239 |
-| `TensorSpec` | 309 |
-| Graph 输入 / 输出 | 38 / 1 |
-| 唯一 activation Storage | 183 |
-| 真实 / 模拟保存 activation | 92 / 92 |
+| `OpSpec` | 240 |
+| `TensorSpec` | 306 |
+| Graph 输入 / 输出 | 34 / 1 |
+| `ScopeSpec` / `TensorRetention` | 2 / 13 |
+| 唯一非持久 activation Storage | 170 |
+| 非持久且 hook 可见的真实 / 模拟保存 activation | 80 / 80 |
+| 加上自定义 ctx 后的反向保留 Tensor | 83 |
+| 反向保留的唯一 Storage | 451,376 bytes |
 | 保存集合缺失 / 多余 / 无法归属 | 0 / 0 / 0 |
-| Storage-aware 前向峰值 | 1,647,400 bytes |
+| Storage-aware 前向峰值 | 484,392 bytes |
 
-比较的是 92 个 Tensor ID 的集合，不只是保存次数。view 和 mutation SSA 版本通过
-`storage_id` 共享底层分配，因此不会重复计算整块 activation。
+比较的是排除参数 Storage 后 80 个 Tensor ID 的集合，不只是保存次数。view 和
+mutation SSA 版本通过 `storage_id` 共享底层分配，因此不会重复计算整块 activation。
+
+此外还单独捕获 `_LogSoftmax`、`_NLLLoss` 两个自定义反向作用域：10 条
+`scope_local → scope_exit` 关系表示 forward Python 局部变量，3 条
+`autograd_context → backward` 关系表示直接写入 `ctx` 的 Tensor。后者不会出现在
+`saved_tensors_hooks` 中，因此不能只靠算子保存集合建模。
 
 通用规则按局部 `requires_grad` 推导时，有 8 个算子实例的 selector 与真实 tape
 不同；真实捕获图使用 `OpSpec.saved_for_backward` 记录 hook 结果，因此最终保存集合
@@ -303,6 +311,11 @@ GraphIR 时生成新的 SSA Tensor ID，但共享原 Storage。3 类内部事件
 捕获器与 profiler 还进行了独立计数交叉验证。唯一非一一映射项是 `Zeros`：profiler
 的第二次 `aclnnInplaceZero` 是后端内部输出初始化，不对应第二个公共 `mint.zeros`
 调用。另有 32 个没有独立 kernel 的 eager 语义算子由捕获 trace 补齐。
+
+逐算子 Ascend `memory_allocated` 对照得到 0.9972 的 Pearson 相关系数。模拟曲线峰值
+484,392 bytes，真实曲线峰值 533,696 bytes，相差 49,304 bytes（低估 9.24%），两者
+都位于 `op0230`。作用域生命周期和峰值位置已经吻合；allocator 绝对值仍包含框架
+对象、分配粒度等逻辑 IR 不表示的部分。
 
 详细实现见
 [真实模型到完整 GraphIR：实现与验证](13-real-model-graph-ir-capture.md)。
@@ -334,8 +347,9 @@ allocator 峰值作数值比较。
 - 56 条 primitive/function 规则齐备，其中 45 条独立反向探针与真实运行一致；
 - 117 个保存事件带有 Cell 调用栈诊断信息；
 - profiler 的 42 类 runtime API、47 类 frontend task、51 类 RunOp 三层目录都完整闭包；
-- 自动捕获 239 个真实算子和 309 个 Tensor，生成结构合法的完整 GraphIR；
-- 92 个真实保存 activation 与模拟保存集合逐 Tensor 一致；
+- 自动捕获 240 个真实算子、306 个 Tensor、2 个自定义反向作用域和 13 条保留关系，
+  生成结构合法的完整 GraphIR；
+- 80 个非持久且 hook 可见的真实保存 activation 与模拟保存集合逐 Tensor 一致；
 - 代表性 GraphIR 的 5 个算子全部完成存活分析；
 - DP、TP、PP、EP、CP 均为 1。
 

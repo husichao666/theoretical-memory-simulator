@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 
-from .core import GraphIR, TensorRole
+from .core import GraphIR, RetainUntil, TensorRole
 from .operator_rules import OperatorRuleRegistry
 
 
@@ -43,6 +43,29 @@ def simulate_forward_liveness(
     """
 
     tensor_by_id = {tensor.id: tensor for tensor in graph.tensors}
+    op_positions = {op.id: index for index, op in enumerate(graph.ops)}
+    scope_exit_positions = {
+        scope.id: op_positions[scope.last_op_id]
+        for scope in graph.scopes
+    }
+    retain_through: dict[str, int] = {}
+    for retention in graph.retentions:
+        if retention.retain_until is not RetainUntil.SCOPE_EXIT:
+            continue
+        retain_through[retention.tensor_id] = max(
+            retain_through.get(retention.tensor_id, -1),
+            scope_exit_positions[retention.scope_id],
+        )
+    backward_retained = {
+        retention.tensor_id
+        for retention in graph.retentions
+        if retention.retain_until is RetainUntil.BACKWARD
+    }
+    persistent_storage_ids = {
+        tensor.effective_storage_id
+        for tensor in graph.tensors
+        if tensor.role in _PERSISTENT_ROLES
+    }
     remaining_users = Counter(
         tensor_id
         for op in graph.ops
@@ -53,7 +76,7 @@ def simulate_forward_liveness(
         for tensor_id in graph.inputs
         if tensor_by_id[tensor_id].role not in _PERSISTENT_ROLES
     }
-    saved: set[str] = set()
+    saved: set[str] = set(backward_retained)
     auxiliary_bytes: dict[str, int] = {}
     graph_outputs = set(graph.outputs)
     snapshots: list[ForwardSnapshot] = []
@@ -64,6 +87,8 @@ def simulate_forward_liveness(
         storages: dict[str, int] = {}
         for tensor_id in live:
             tensor = tensor_by_id[tensor_id]
+            if tensor.effective_storage_id in persistent_storage_ids:
+                continue
             storages[tensor.effective_storage_id] = max(
                 storages.get(tensor.effective_storage_id, 0),
                 tensor.effective_storage_nbytes,
@@ -71,7 +96,7 @@ def simulate_forward_liveness(
         tensor_bytes = sum(storages.values())
         return tensor_bytes + sum(auxiliary_bytes.values())
 
-    for op in graph.ops:
+    for op_index, op in enumerate(graph.ops):
         missing = [
             tensor_id
             for tensor_id in op.inputs
@@ -118,7 +143,7 @@ def simulate_forward_liveness(
             remaining_users[tensor_id] -= 1
 
         released: list[str] = []
-        candidates = tuple(dict.fromkeys(op.inputs + op.outputs))
+        candidates = tuple(live)
         for tensor_id in candidates:
             tensor = tensor_by_id[tensor_id]
             if tensor.role in _PERSISTENT_ROLES:
@@ -128,6 +153,7 @@ def simulate_forward_liveness(
                 and tensor_id not in saved
                 and tensor_id not in graph_outputs
                 and tensor_id in live
+                and retain_through.get(tensor_id, -1) <= op_index
             ):
                 live.remove(tensor_id)
                 released.append(tensor_id)

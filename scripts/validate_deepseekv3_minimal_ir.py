@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Validate the minimal IR against a tiny real MindFormers DeepSeekV3 model.
+"""Validate the minimal IR against a scaled real MindFormers DeepSeekV3 model.
 
 The model class and MLA/MoE implementation are real MindFormers code.  Only
-dimensions are reduced so a full forward/backward fits on one Ascend device.
+dimensions are configurable so a full forward/backward fits on one Ascend
+device.
 The script deliberately rejects distributed launch environments because the
 minimal IR does not yet model rank placement or communication.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import json
 import os
 import platform
@@ -48,6 +50,16 @@ def _parse_args() -> argparse.Namespace:
             "primitive/kernel APIs"
         ),
     )
+    parser.add_argument(
+        "--model-scale",
+        choices=("tiny", "enlarged", "large"),
+        default="tiny",
+        help=(
+            "tiny is the fast correctness fixture; enlarged uses seq=512, "
+            "hidden=1024, and 4 layers; large targets a 64 GiB card with "
+            "seq=2048, hidden=2048, and 8 layers"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -61,20 +73,63 @@ def _reject_distributed_launch() -> None:
         )
 
 
-def _tiny_deepseek_config(DeepseekV3Config: type) -> Any:
-    """Keep the real MLA + dense/MLP + MoE topology with tiny dimensions."""
+def _deepseek_config(DeepseekV3Config: type, scale: str) -> Any:
+    """Keep the real MLA + dense/MLP + MoE topology at a selected scale."""
+
+    dimensions = {
+        "tiny": {
+            "vocab_size": 256,
+            "seq_length": 16,
+            "max_position_embeddings": 64,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "moe_intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "kv_lora_rank": 32,
+            "q_lora_rank": 64,
+            "qk_rope_head_dim": 16,
+            "v_head_dim": 16,
+            "qk_nope_head_dim": 16,
+        },
+        "enlarged": {
+            "vocab_size": 4096,
+            "seq_length": 512,
+            "max_position_embeddings": 1024,
+            "hidden_size": 1024,
+            "intermediate_size": 2048,
+            "moe_intermediate_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 8,
+            "kv_lora_rank": 128,
+            "q_lora_rank": 256,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 64,
+            "qk_nope_head_dim": 64,
+        },
+        "large": {
+            "vocab_size": 32000,
+            "seq_length": 2048,
+            "max_position_embeddings": 4096,
+            "hidden_size": 2048,
+            "intermediate_size": 8192,
+            "moe_intermediate_size": 4096,
+            "num_hidden_layers": 8,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 16,
+            "kv_lora_rank": 256,
+            "q_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 64,
+            "qk_nope_head_dim": 64,
+        },
+    }[scale]
 
     return DeepseekV3Config(
-        vocab_size=256,
-        seq_length=16,
-        max_position_embeddings=64,
-        hidden_size=128,
-        intermediate_size=256,
-        moe_intermediate_size=256,
-        num_hidden_layers=2,
+        **dimensions,
         num_nextn_predict_layers=0,
-        num_attention_heads=4,
-        num_key_value_heads=4,
         n_shared_experts=1,
         n_routed_experts=4,
         num_experts_per_tok=2,
@@ -89,11 +144,6 @@ def _tiny_deepseek_config(DeepseekV3Config: type) -> Any:
         use_flash_attention=False,
         multi_latent_attention=True,
         mla_qkv_concat=True,
-        kv_lora_rank=32,
-        q_lora_rank=64,
-        qk_rope_head_dim=16,
-        v_head_dim=16,
-        qk_nope_head_dim=16,
         qk_layernorm=True,
         hidden_act="fusedswiglu",
         add_bias_linear=False,
@@ -172,17 +222,29 @@ def _run_model_forward_backward(
     ms: Any,
     np: Any,
     model: Any,
+    *,
+    batch_size: int,
+    sequence_length: int,
+    vocab_size: int,
 ) -> dict[str, Any]:
     """Run one real training forward/backward and summarize saved tensors."""
 
-    batch_size = 1
-    sequence_length = 16
     input_ids = ms.Tensor(
-        np.arange(sequence_length, dtype=np.int32).reshape(batch_size, -1) % 256
+        np.arange(
+            batch_size * sequence_length,
+            dtype=np.int32,
+        ).reshape(batch_size, -1)
+        % vocab_size
     )
     labels = ms.Tensor(
-        (np.arange(sequence_length, dtype=np.int32).reshape(batch_size, -1) + 1)
-        % 256
+        (
+            np.arange(
+                batch_size * sequence_length,
+                dtype=np.int32,
+            ).reshape(batch_size, -1)
+            + 1
+        )
+        % vocab_size
     )
     loss_mask = ms.Tensor(np.ones((batch_size, sequence_length), dtype=np.float32))
     position_ids = ms.Tensor(
@@ -195,9 +257,15 @@ def _run_model_forward_backward(
         build_mindspore_operator_registry,
     )
 
+    device_memory_samples: list[int] = []
+
+    def observe_device_memory(_captured_op: Any) -> None:
+        device_memory_samples.append(int(ms.runtime.memory_allocated()))
+
     graph_capture = MindSporeModelIRCapture(
         "deepseek-v3-tiny-training-forward",
         root_cell=model,
+        op_observer=observe_device_memory,
     )
     graph_capture.register_input("input_ids", input_ids)
     graph_capture.register_input("labels", labels)
@@ -265,7 +333,7 @@ def _run_model_forward_backward(
             if popped != call_id:
                 raise RuntimeError("MindSpore Cell call stack became unbalanced")
 
-    def pack_hook(tensor: Any) -> tuple[Any, Any, int]:
+    def pack_hook(tensor: Any) -> tuple[Any, int]:
         graph_capture.observe_saved_tensor(tensor)
         index = len(packed)
         pointer = _pointer(tensor)
@@ -286,12 +354,12 @@ def _run_model_forward_backward(
                 "_pointer": pointer,
             }
         )
-        return tensor.asnumpy(), tensor.dtype, index
+        return tensor, index
 
-    def unpack_hook(payload: tuple[Any, Any, int]) -> Any:
-        array, dtype, index = payload
+    def unpack_hook(payload: tuple[Any, int]) -> Any:
+        tensor, index = payload
         unpack_order.append(index)
-        return ms.Tensor(array, dtype=dtype)
+        return tensor
 
     def forward(
         tokens: Any,
@@ -326,13 +394,19 @@ def _run_model_forward_backward(
     ms.runtime.synchronize()
     after = _memory_stats(ms)
 
-    gradient_arrays = [
-        gradient.asnumpy()
+    valid_gradients = [
+        gradient
         for gradient in gradients
         if gradient is not None
     ]
-    finite_gradients = all(bool(np.isfinite(array).all()) for array in gradient_arrays)
-    nonzero_gradients = sum(bool(np.count_nonzero(array)) for array in gradient_arrays)
+    finite_gradients = all(
+        bool(ms.ops.isfinite(gradient).all().asnumpy())
+        for gradient in valid_gradients
+    )
+    nonzero_gradients = sum(
+        bool(ms.ops.count_nonzero(gradient).asnumpy())
+        for gradient in valid_gradients
+    )
 
     shape_histogram = Counter(
         (
@@ -443,10 +517,99 @@ def _run_model_forward_backward(
         graph,
         build_mindspore_operator_registry(),
     )
+    if len(device_memory_samples) != len(graph_validation.liveness.snapshots):
+        raise RuntimeError(
+            "device memory samples do not align with captured GraphIR: "
+            f"{len(device_memory_samples)} samples for "
+            f"{len(graph_validation.liveness.snapshots)} ops"
+        )
+    persistent_roles = {"parameter", "constant"}
+    input_storages = {
+        graph.tensor(tensor_id).effective_storage_id:
+        graph.tensor(tensor_id).effective_storage_nbytes
+        for tensor_id in graph.inputs
+        if graph.tensor(tensor_id).role.value not in persistent_roles
+    }
+    input_activation_bytes = sum(input_storages.values())
+    baseline_allocated = before["memory_allocated"]
+    memory_curve = []
+    for index, (captured, snapshot, allocated) in enumerate(
+        zip(
+            graph_validation.captured_ops,
+            graph_validation.liveness.snapshots,
+            device_memory_samples,
+            strict=True,
+        )
+    ):
+        memory_curve.append(
+            {
+                "index": index,
+                "op_id": captured.spec.id,
+                "operator": str(captured.spec.operator),
+                "source": captured.source,
+                "scope": list(captured.scope),
+                "simulated_activation_bytes": (
+                    snapshot.activation_bytes_during_op
+                ),
+                "device_allocated_bytes": allocated,
+                "device_activation_delta_bytes": (
+                    allocated - baseline_allocated + input_activation_bytes
+                ),
+            }
+        )
+    simulated_curve = np.asarray(
+        [
+            point["simulated_activation_bytes"]
+            for point in memory_curve
+        ],
+        dtype=np.float64,
+    )
+    device_curve = np.asarray(
+        [
+            point["device_activation_delta_bytes"]
+            for point in memory_curve
+        ],
+        dtype=np.float64,
+    )
+    correlation = (
+        float(np.corrcoef(simulated_curve, device_curve)[0, 1])
+        if len(memory_curve) > 1
+        and float(np.std(simulated_curve)) > 0
+        and float(np.std(device_curve)) > 0
+        else None
+    )
+    simulated_peak_index = int(np.argmax(simulated_curve))
+    device_peak_index = int(np.argmax(device_curve))
+    absolute_errors = np.abs(simulated_curve - device_curve)
+    memory_curve_comparison = {
+        "sample_count": len(memory_curve),
+        "baseline_device_allocated_bytes": baseline_allocated,
+        "input_activation_bytes": input_activation_bytes,
+        "simulated_peak_bytes": int(simulated_curve[simulated_peak_index]),
+        "simulated_peak_index": simulated_peak_index,
+        "simulated_peak_op_id": memory_curve[simulated_peak_index]["op_id"],
+        "device_delta_peak_bytes": int(device_curve[device_peak_index]),
+        "device_delta_peak_index": device_peak_index,
+        "device_delta_peak_op_id": memory_curve[device_peak_index]["op_id"],
+        "pearson_correlation": correlation,
+        "mean_absolute_error_bytes": int(np.mean(absolute_errors)),
+        "root_mean_squared_error_bytes": int(
+            np.sqrt(np.mean(np.square(simulated_curve - device_curve)))
+        ),
+        "curve": memory_curve,
+        "measurement_note": (
+            "device delta is memory_allocated before each wrapped semantic "
+            "forward op returns "
+            "minus the pre-forward baseline, plus graph input activation "
+            "bytes; simulated bytes use the matching during-op liveness "
+            "snapshot. Device memory still includes framework allocations "
+            "not represented by the logical activation IR"
+        ),
+    }
 
     return {
         "loss": float(loss.asnumpy()),
-        "gradient_tensors": len(gradient_arrays),
+        "gradient_tensors": len(valid_gradients),
         "finite_gradients": finite_gradients,
         "nonzero_gradient_tensors": nonzero_gradients,
         "saved_tensor_count": len(packed),
@@ -510,6 +673,7 @@ def _run_model_forward_backward(
         ],
         "memory_before": before,
         "memory_after": after,
+        "memory_curve_comparison": memory_curve_comparison,
         "captured_graph_ir": graph_capture.summary(graph_validation),
     }
 
@@ -519,17 +683,36 @@ def _profile_forward_operators(
     np: Any,
     model: Any,
     output_dir: Path,
+    *,
+    batch_size: int,
+    sequence_length: int,
+    vocab_size: int,
 ) -> dict[str, Any]:
     """Profile one real forward and inventory launched Ascend operator APIs."""
 
     input_ids = ms.Tensor(
-        np.arange(16, dtype=np.int32).reshape(1, -1) % 256
+        np.arange(
+            batch_size * sequence_length,
+            dtype=np.int32,
+        ).reshape(batch_size, -1)
+        % vocab_size
     )
     labels = ms.Tensor(
-        (np.arange(16, dtype=np.int32).reshape(1, -1) + 1) % 256
+        (
+            np.arange(
+                batch_size * sequence_length,
+                dtype=np.int32,
+            ).reshape(batch_size, -1)
+            + 1
+        )
+        % vocab_size
     )
-    loss_mask = ms.Tensor(np.ones((1, 16), dtype=np.float32))
-    position_ids = ms.Tensor(np.arange(16, dtype=np.int32).reshape(1, -1))
+    loss_mask = ms.Tensor(
+        np.ones((batch_size, sequence_length), dtype=np.float32)
+    )
+    position_ids = ms.Tensor(
+        np.arange(sequence_length, dtype=np.int32).reshape(1, -1)
+    )
 
     profiler = ms.Profiler(
         output_path=str(output_dir),
@@ -885,27 +1068,29 @@ def main() -> int:
         DeepseekV3ForCausalLM,
     )
 
+    max_device_memory = "60GB" if args.model_scale == "large" else "16GB"
     init_context(
         use_parallel=False,
         context_config={
             "mode": "PYNATIVE_MODE",
             "device_target": "Ascend",
             "device_id": 0,
-            "max_device_memory": "16GB",
+            "max_device_memory": max_device_memory,
         },
     )
     ms.set_deterministic(True)
     ms.set_seed(42)
     np.random.seed(42)
 
-    config = _tiny_deepseek_config(DeepseekV3Config)
+    config = _deepseek_config(DeepseekV3Config, args.model_scale)
     converted = config.convert_to_transformer_config(is_mla_model=True)
+    batch_size = 1
     model = DeepseekV3ForCausalLM(config)
     model.set_train(True)
     model.init_states()
     parameters = tuple(model.trainable_params())
     nonzero_parameter_tensors = sum(
-        bool(np.count_nonzero(parameter.asnumpy()))
+        bool(ms.ops.count_nonzero(parameter).asnumpy())
         for parameter in parameters
     )
     forward_operator_profile = None
@@ -918,8 +1103,14 @@ def main() -> int:
             np,
             profile_model,
             args.profile_dir,
+            batch_size=batch_size,
+            sequence_length=converted.seq_length,
+            vocab_size=converted.vocab_size,
         )
         del profile_model
+        gc.collect()
+        ms.runtime.synchronize()
+        ms.runtime.empty_cache()
 
     report = {
         "schema_version": "1.0",
@@ -931,6 +1122,7 @@ def main() -> int:
             "device_target": "Ascend",
             "physical_device_id": args.device_id,
             "logical_device_id": 0,
+            "max_device_memory": max_device_memory,
             "distributed": False,
         },
         "support_boundary": {
@@ -969,7 +1161,8 @@ def main() -> int:
             "trainable_bytes": sum(int(parameter.nbytes) for parameter in parameters),
             "nonzero_parameter_tensors": nonzero_parameter_tensors,
             "config": {
-                "batch_size": 1,
+                "scale": args.model_scale,
+                "batch_size": batch_size,
                 "seq_length": converted.seq_length,
                 "vocab_size": converted.vocab_size,
                 "hidden_size": converted.hidden_size,
@@ -989,7 +1182,14 @@ def main() -> int:
                 "context_parallel_size": converted.context_parallel_size,
             },
         },
-        "full_model_forward_backward": _run_model_forward_backward(ms, np, model),
+        "full_model_forward_backward": _run_model_forward_backward(
+            ms,
+            np,
+            model,
+            batch_size=batch_size,
+            sequence_length=converted.seq_length,
+            vocab_size=converted.vocab_size,
+        ),
         "forward_operator_profile": forward_operator_profile,
         "independent_save_probes": _rerun_independent_save_probes(),
         "representative_ir_liveness": _simulate_deepseek_mlp_ir(),
@@ -1014,10 +1214,18 @@ def main() -> int:
     )
     checks = {
         "real_deepseek_class": type(model).__name__ == "PyNativeDeepseekV3ForCausalLM",
-        "dense_and_moe_layers_present": [
-            type(layer.mlp).__name__
-            for layer in model.model.decoder.layers
-        ] == ["MLP", "MoELayer"],
+        "dense_and_moe_layers_present": (
+            "MLP"
+            in {
+                type(layer.mlp).__name__
+                for layer in model.model.decoder.layers
+            }
+            and "MoELayer"
+            in {
+                type(layer.mlp).__name__
+                for layer in model.model.decoder.layers
+            }
+        ),
         "parameters_initialized": nonzero_parameter_tensors > 0,
         "all_parameter_gradients_returned": (
             model_result["gradient_tensors"] == len(parameters)
