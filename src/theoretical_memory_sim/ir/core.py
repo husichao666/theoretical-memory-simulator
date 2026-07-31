@@ -1,8 +1,9 @@
 """A deliberately small, framework-neutral graph IR.
 
-The first implementation keeps shapes concrete and models logical tensors
-rather than allocator/storage details.  Operators are stored in execution
-order, while their inputs and outputs also define the data-flow graph.
+Shapes remain concrete. Logical tensor identity is separated from the
+optional backing-storage identity so views and functionalized mutations can
+share one allocation. Operators are stored in execution order, while their
+inputs and outputs also define the data-flow graph.
 """
 
 from __future__ import annotations
@@ -14,29 +15,46 @@ from math import prod
 
 class DType(str, Enum):
     BOOL = "bool"
+    INT8 = "int8"
     UINT8 = "uint8"
+    INT16 = "int16"
+    UINT16 = "uint16"
     INT32 = "int32"
+    UINT32 = "uint32"
     INT64 = "int64"
+    UINT64 = "uint64"
     FLOAT16 = "float16"
     BFLOAT16 = "bfloat16"
     FLOAT32 = "float32"
+    FLOAT64 = "float64"
+    COMPLEX64 = "complex64"
+    COMPLEX128 = "complex128"
 
     @property
     def byte_width(self) -> int:
         return {
             DType.BOOL: 1,
+            DType.INT8: 1,
             DType.UINT8: 1,
+            DType.INT16: 2,
+            DType.UINT16: 2,
             DType.INT32: 4,
+            DType.UINT32: 4,
             DType.INT64: 8,
+            DType.UINT64: 8,
             DType.FLOAT16: 2,
             DType.BFLOAT16: 2,
             DType.FLOAT32: 4,
+            DType.FLOAT64: 8,
+            DType.COMPLEX64: 8,
+            DType.COMPLEX128: 16,
         }[self]
 
 
 class TensorRole(str, Enum):
     INPUT = "input"
     PARAMETER = "parameter"
+    CONSTANT = "constant"
     ACTIVATION = "activation"
     OUTPUT = "output"
 
@@ -63,12 +81,21 @@ class TensorSpec:
     shape: tuple[int, ...]
     dtype: DType
     role: TensorRole = TensorRole.ACTIVATION
+    requires_grad: bool = False
+    storage_id: str | None = None
+    storage_nbytes: int | None = None
 
     def __post_init__(self) -> None:
         if not self.id:
             raise ValueError("tensor id must be non-empty")
         if any(dim < 0 for dim in self.shape):
             raise ValueError(f"tensor {self.id!r} has a negative dimension")
+        if self.storage_id == "":
+            raise ValueError("storage id must be non-empty when provided")
+        if self.storage_nbytes is not None and self.storage_nbytes < self.nbytes:
+            raise ValueError(
+                f"tensor {self.id!r} storage is smaller than its logical value"
+            )
 
     @property
     def numel(self) -> int:
@@ -78,6 +105,14 @@ class TensorSpec:
     def nbytes(self) -> int:
         return self.numel * self.dtype.byte_width
 
+    @property
+    def effective_storage_id(self) -> str:
+        return self.storage_id or self.id
+
+    @property
+    def effective_storage_nbytes(self) -> int:
+        return self.storage_nbytes if self.storage_nbytes is not None else self.nbytes
+
 
 @dataclass(frozen=True)
 class OpSpec:
@@ -85,6 +120,7 @@ class OpSpec:
     operator: OperatorKey
     inputs: tuple[str, ...]
     outputs: tuple[str, ...]
+    saved_for_backward: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -167,6 +203,16 @@ def validate_graph(graph: GraphIR) -> None:
                 )
             produced.add(tensor_id)
             available.add(tensor_id)
+        if op.saved_for_backward is not None:
+            for tensor_id in op.saved_for_backward:
+                if tensor_id not in tensors:
+                    raise GraphValidationError(
+                        f"op {op.id!r} saves unknown tensor {tensor_id!r}"
+                    )
+                if tensor_id not in available:
+                    raise GraphValidationError(
+                        f"op {op.id!r} saves unavailable tensor {tensor_id!r}"
+                    )
 
     undeclared = set(tensors) - set(graph.inputs) - produced
     if undeclared:

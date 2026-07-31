@@ -100,14 +100,14 @@ device      Ascend
 
 | 类别 | 数量 | 校验方式 |
 |---|---:|---|
-| primitive/function 规则 | 51 | 注册表严格查询 |
+| primitive/function 规则 | 56 | 注册表严格查询 |
 | 真实 forward/backward 探针 | 45 | `saved_tensors_hooks` |
-| source/不可微规则 | 6 | 源码与 dtype/梯度语义 |
+| 未独立探针规则 | 11 | source/不可微、argsort variant、4 类 mutation |
 | profiler runtime API | 42 | 真实 DeepSeekV3 forward |
 | profiler frontend task | 47 | 真实 PyNative frontend trace |
 | profiler RunOp | 51 | 包含具体 view op 名称 |
-| runtime API → 逻辑算子 | 39 | 进入 GraphIR |
-| runtime 内部/暂不支持 mutation | 3 | 明确不伪装成普通 SSA 算子 |
+| runtime API → 逻辑算子 | 41 | 进入 GraphIR |
+| runtime 内部事件 | 1 | 明确不伪装成普通 SSA 算子 |
 
 有保存内容的关键规则包括：
 
@@ -129,11 +129,12 @@ device      Ascend
 规则 variant 需要继续区分 grad mask、dtype、融合 kernel 和 inplace 等条件。
 
 `FusedRMSNorm` 和 `FusedSwiGlu` 不作为 Cell 规则登记；它们已经下沉为真实的
-`ops.rms_norm` 与 `ops.swiglu` primitive。当前 51 条规则全部是 primitive/function。
+`ops.rms_norm` 与 `ops.swiglu` primitive。当前 56 条规则全部是 primitive/function。
 
 Cell 调用栈只用于诊断“某个保存事件发生在哪个模块内部”，不参与 liveness，也不与
 内部 primitive 同时计数。profiler 观察到的 42 类 runtime API、47 类 frontend task
-和 51 类 RunOp 均已全部进入严格目录；mutation 和 profiler 内部事件不创建伪造规则。详细映射见
+和 51 类 RunOp 均已全部进入严格目录；mutation 被函数化成共享 Storage 的 SSA
+版本，profiler 内部事件不创建伪造规则。详细映射见
 [MindFormers DeepSeekV3 单卡验证](12-deepseekv3-single-card-validation.md)。
 
 ## 4. 当前边界

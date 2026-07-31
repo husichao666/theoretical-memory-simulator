@@ -158,10 +158,42 @@ class BackwardSaveRule:
     operator: OperatorKey
     saved_tensors: tuple[SavedTensorSelector, ...] = ()
     auxiliary_saves: tuple[AuxiliarySaveSpec, ...] = ()
+    saved_tensor_dependencies: tuple[tuple[int, ...], ...] = ()
+    auxiliary_dependencies: tuple[tuple[int, ...], ...] = ()
 
-    def resolve_tensor_ids(self, op: OpSpec) -> tuple[str, ...]:
+    def __post_init__(self) -> None:
+        if (
+            self.saved_tensor_dependencies
+            and len(self.saved_tensor_dependencies) != len(self.saved_tensors)
+        ):
+            raise ValueError(
+                "saved tensor dependencies must align with saved tensors"
+            )
+        if (
+            self.auxiliary_dependencies
+            and len(self.auxiliary_dependencies) != len(self.auxiliary_saves)
+        ):
+            raise ValueError(
+                "auxiliary dependencies must align with auxiliary saves"
+            )
+
+    def resolve_tensor_ids(
+        self,
+        op: OpSpec,
+        graph: GraphIR | None = None,
+    ) -> tuple[str, ...]:
         resolved: list[str] = []
-        for selector in self.saved_tensors:
+        for position, selector in enumerate(self.saved_tensors):
+            if (
+                graph is not None
+                and self.saved_tensor_dependencies
+                and not self._needs_any_input_gradient(
+                    op,
+                    graph,
+                    self.saved_tensor_dependencies[position],
+                )
+            ):
+                continue
             values = op.inputs if selector.source is SaveSource.INPUT else op.outputs
             if selector.index >= len(values):
                 raise RuleResolutionError(
@@ -170,6 +202,54 @@ class BackwardSaveRule:
                 )
             resolved.append(values[selector.index])
         return tuple(resolved)
+
+    def active_saved_tensors(
+        self,
+        op: OpSpec,
+        graph: GraphIR,
+    ) -> tuple[SavedTensorSelector, ...]:
+        if not self.saved_tensor_dependencies:
+            return self.saved_tensors
+        return tuple(
+            selector
+            for position, selector in enumerate(self.saved_tensors)
+            if self._needs_any_input_gradient(
+                op,
+                graph,
+                self.saved_tensor_dependencies[position],
+            )
+        )
+
+    @staticmethod
+    def _needs_any_input_gradient(
+        op: OpSpec,
+        graph: GraphIR,
+        dependencies: tuple[int, ...],
+    ) -> bool:
+        return any(
+            index < len(op.inputs)
+            and graph.tensor(op.inputs[index]).requires_grad
+            for index in dependencies
+        )
+
+    def materialize_auxiliary_saves(
+        self,
+        op: OpSpec,
+        graph: GraphIR,
+    ) -> tuple[TensorSpec, ...]:
+        result = []
+        for position, auxiliary in enumerate(self.auxiliary_saves):
+            if (
+                self.auxiliary_dependencies
+                and not self._needs_any_input_gradient(
+                    op,
+                    graph,
+                    self.auxiliary_dependencies[position],
+                )
+            ):
+                continue
+            result.append(auxiliary.materialize(op, graph))
+        return tuple(result)
 
 
 class RuleResolutionError(ValueError):

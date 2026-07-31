@@ -9,6 +9,9 @@ from .core import GraphIR, TensorRole
 from .operator_rules import OperatorRuleRegistry
 
 
+_PERSISTENT_ROLES = {TensorRole.PARAMETER, TensorRole.CONSTANT}
+
+
 @dataclass(frozen=True)
 class ForwardSnapshot:
     op_id: str
@@ -48,7 +51,7 @@ def simulate_forward_liveness(
     live = {
         tensor_id
         for tensor_id in graph.inputs
-        if tensor_by_id[tensor_id].role is not TensorRole.PARAMETER
+        if tensor_by_id[tensor_id].role not in _PERSISTENT_ROLES
     }
     saved: set[str] = set()
     auxiliary_bytes: dict[str, int] = {}
@@ -58,14 +61,21 @@ def simulate_forward_liveness(
     peak_op_id: str | None = None
 
     def current_bytes() -> int:
-        tensor_bytes = sum(tensor_by_id[tensor_id].nbytes for tensor_id in live)
+        storages: dict[str, int] = {}
+        for tensor_id in live:
+            tensor = tensor_by_id[tensor_id]
+            storages[tensor.effective_storage_id] = max(
+                storages.get(tensor.effective_storage_id, 0),
+                tensor.effective_storage_nbytes,
+            )
+        tensor_bytes = sum(storages.values())
         return tensor_bytes + sum(auxiliary_bytes.values())
 
     for op in graph.ops:
         missing = [
             tensor_id
             for tensor_id in op.inputs
-            if tensor_by_id[tensor_id].role is not TensorRole.PARAMETER
+            if tensor_by_id[tensor_id].role not in _PERSISTENT_ROLES
             and tensor_id not in live
         ]
         if missing:
@@ -74,20 +84,28 @@ def simulate_forward_liveness(
         allocated = tuple(
             tensor_id
             for tensor_id in op.outputs
-            if tensor_by_id[tensor_id].role is not TensorRole.PARAMETER
+            if tensor_by_id[tensor_id].role not in _PERSISTENT_ROLES
         )
         live.update(allocated)
 
         rule = registry.require(op.operator)
-        saved_ids = rule.resolve_tensor_ids(op)
+        saved_ids = (
+            op.saved_for_backward
+            if op.saved_for_backward is not None
+            else rule.resolve_tensor_ids(op, graph)
+        )
         saved.update(
             tensor_id
             for tensor_id in saved_ids
-            if tensor_by_id[tensor_id].role is not TensorRole.PARAMETER
+            if tensor_by_id[tensor_id].role not in _PERSISTENT_ROLES
         )
         auxiliary_ids: list[str] = []
-        for auxiliary in rule.auxiliary_saves:
-            tensor = auxiliary.materialize(op, graph)
+        auxiliary_saves = (
+            ()
+            if op.saved_for_backward is not None
+            else rule.materialize_auxiliary_saves(op, graph)
+        )
+        for tensor in auxiliary_saves:
             auxiliary_bytes[tensor.id] = tensor.nbytes
             auxiliary_ids.append(tensor.id)
 
@@ -103,7 +121,7 @@ def simulate_forward_liveness(
         candidates = tuple(dict.fromkeys(op.inputs + op.outputs))
         for tensor_id in candidates:
             tensor = tensor_by_id[tensor_id]
-            if tensor.role is TensorRole.PARAMETER:
+            if tensor.role in _PERSISTENT_ROLES:
                 continue
             if (
                 remaining_users[tensor_id] == 0

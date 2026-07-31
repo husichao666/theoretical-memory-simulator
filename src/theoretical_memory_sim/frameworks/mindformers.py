@@ -9,9 +9,7 @@ from __future__ import annotations
 
 from theoretical_memory_sim.ir import (
     AuxiliarySaveSpec,
-    AuxiliaryShapeKind,
     BackwardSaveRule,
-    DType,
     OperatorKey,
     OperatorRuleRegistry,
     SavedTensorSelector,
@@ -22,6 +20,7 @@ from theoretical_memory_sim.ir import (
 MINT_ADD = OperatorKey("mindspore", "mint.add.TensorTensor")
 MINT_ADD_SCALAR = OperatorKey("mindspore", "mint.add.TensorScalar")
 MINT_ARANGE = OperatorKey("mindspore", "mint.arange")
+MINT_ARGSORT = OperatorKey("mindspore", "mint.argsort")
 MINT_CAT = OperatorKey("mindspore", "mint.cat")
 MINT_CONTIGUOUS = OperatorKey("mindspore", "Tensor.contiguous")
 MINT_COS = OperatorKey("mindspore", "mint.cos")
@@ -66,6 +65,13 @@ MINT_TRANSPOSE = OperatorKey("mindspore", "mint.transpose")
 MINT_TRIL = OperatorKey("mindspore", "mint.tril")
 MINT_UNSQUEEZE = OperatorKey("mindspore", "mint.unsqueeze")
 MINT_ZEROS = OperatorKey("mindspore", "mint.zeros")
+TENSOR_SETITEM = OperatorKey("mindspore", "Tensor.__setitem__")
+TENSOR_SETITEM_TENSOR_INDEX = OperatorKey(
+    "mindspore",
+    "Tensor.__setitem__.TensorIndex",
+)
+TENSOR_SCATTER_INPLACE = OperatorKey("mindspore", "Tensor.scatter_")
+TENSOR_ADD_INPLACE = OperatorKey("mindspore", "Tensor.add_")
 OPS_CAST = OperatorKey("mindspore", "ops.cast")
 OPS_FLASH_ATTENTION_SCORE = OperatorKey(
     "mindspore",
@@ -82,6 +88,7 @@ _ALL_OPERATORS = (
     MINT_ADD,
     MINT_ADD_SCALAR,
     MINT_ARANGE,
+    MINT_ARGSORT,
     MINT_CAT,
     MINT_CONTIGUOUS,
     MINT_COS,
@@ -123,6 +130,10 @@ _ALL_OPERATORS = (
     MINT_TRIL,
     MINT_UNSQUEEZE,
     MINT_ZEROS,
+    TENSOR_SETITEM,
+    TENSOR_SETITEM_TENSOR_INDEX,
+    TENSOR_SCATTER_INPLACE,
+    TENSOR_ADD_INPLACE,
     OPS_CAST,
     OPS_FLASH_ATTENTION_SCORE,
     OPS_GROUPED_MATMUL,
@@ -173,22 +184,40 @@ _SAVED_TENSORS = {
     OPS_GROUPED_MATMUL: (_I0, _I1, _I2),
     OPS_LINEAR: (_I0, _I1),
     OPS_MASKED_FILL: (_I1,),
-    OPS_RMS_NORM: (_I0, _I1),
+    OPS_RMS_NORM: (_I0, _I1, _O1),
     OPS_SWIGLU: (_I0,),
+    TENSOR_SETITEM_TENSOR_INDEX: (_I1, _I2),
+    TENSOR_SCATTER_INPLACE: (_I1,),
 }
 
-_AUXILIARY_SAVES = {
-    OPS_RMS_NORM: (
-        AuxiliarySaveSpec(
-            name="rstd",
-            shape_kind=AuxiliaryShapeKind.REDUCE_INPUT,
-            input_index=0,
-            axes=(-1,),
-            keepdims=True,
-            dtype=DType.FLOAT32,
-        ),
-    ),
+_SAVED_TENSOR_DEPENDENCIES = {
+    MINT_COS: ((0,),),
+    MINT_DIV: ((0, 1), (1,)),
+    MINT_EXP: ((0,),),
+    MINT_GATHER: ((0,), (0,)),
+    MINT_INDEX: ((0,),),
+    MINT_INDEX_SELECT: ((0,),),
+    MINT_LOG: ((0,),),
+    MINT_MATMUL: ((1,), (0,)),
+    MINT_MAX_DIM: ((0,),),
+    MINT_MUL: ((1,), (0,)),
+    MINT_OUTER: ((1,), (0,)),
+    MINT_SIGMOID: ((0,),),
+    MINT_SILU: ((0,),),
+    MINT_SIN: ((0,),),
+    MINT_SOFTMAX: ((0,),),
+    MINT_SORT: ((0,),),
+    MINT_TOPK: ((0,),),
+    OPS_FLASH_ATTENTION_SCORE: ((0, 1, 2),) * 8,
+    OPS_GROUPED_MATMUL: ((1,), (0,), (0, 1)),
+    OPS_LINEAR: ((1,), (0,)),
+    OPS_MASKED_FILL: ((0,),),
+    OPS_RMS_NORM: ((1,), (0,), (0, 1)),
+    OPS_SWIGLU: ((0,),),
+    TENSOR_SETITEM_TENSOR_INDEX: ((0, 2), (0, 2)),
 }
+
+_AUXILIARY_SAVES: dict[OperatorKey, tuple[AuxiliarySaveSpec, ...]] = {}
 
 def mindspore_pynative_operator_rules() -> tuple[BackwardSaveRule, ...]:
     """Return the complete rule set for the profiled single-card path."""
@@ -198,6 +227,10 @@ def mindspore_pynative_operator_rules() -> tuple[BackwardSaveRule, ...]:
             operator=operator,
             saved_tensors=_SAVED_TENSORS.get(operator, ()),
             auxiliary_saves=_AUXILIARY_SAVES.get(operator, ()),
+            saved_tensor_dependencies=_SAVED_TENSOR_DEPENDENCIES.get(
+                operator,
+                (),
+            ),
         )
         for operator in _ALL_OPERATORS
     )

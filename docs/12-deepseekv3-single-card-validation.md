@@ -2,19 +2,19 @@
 
 ## 1. 结论
 
-当前最小 IR 只描述一张卡上的一个本地逻辑图。
+当前最小 IR 只描述一张卡上的一个本地逻辑图，并且已经能从一次真实
+MindFormers PyNative execution 自动生成这张图。
 
 更准确地说，它目前：
 
 - 能表示本地张量、算子依赖、反向保存规则和前向存活状态；
 - 没有 `rank`、设备放置、通信算子或并行组等数据结构；
 - 不能表示 DP、TP、PP、EP、CP，也不能计算它们引入的通信与跨 rank 生命周期；
-- 核心库尚未主动拒绝并行图，因为它还没有模型导入入口；本验证程序会在发现
+- 捕获入口只接受本地 eager execution；本验证程序会在发现
   `MS_WORKER_NUM != 1` 或 `RANK_SIZE != 1` 时立即报错，避免误把多卡运行当作已支持。
 
-因此，“当前只支持单卡”是正确的功能边界，但不应理解成已经有一个完整的单卡
-DeepSeekV3 图导入器。目前验证覆盖的是“真实模型前反向 + 真实算子规则 + 代表性子图
-IR 存活分析”三部分。
+因此，“当前只支持单卡”是正确的功能边界。验证覆盖“真实模型前反向 + 完整执行路径
+GraphIR 捕获 + 真实保存集合对照 + Storage-aware 前向存活分析”。
 
 ## 2. 为什么不用 671B 原尺寸
 
@@ -155,8 +155,9 @@ storage 去重。
 | `mindspore.ops.GroupedMatmul` | `input[0]`, `input[1]`, `input[2]` |
 | `mindspore.ops.FlashAttentionScore` | `input[0..3]`, `output[0..3]` |
 
-最终规则库共有 51 条 primitive/function 规则：45 / 45 反向探针匹配，6 条明确
-属于 source 或不可微。独立探针中保存的张量都被反向完全消费。
+最终规则库共有 56 条 primitive/function 规则：45 / 45 独立反向探针匹配；其余
+11 条覆盖 source/不可微、`argsort` variant 和 4 类 mutation。独立探针中保存的
+张量都被反向完全消费，mutation 又由完整模型 trace 校验。
 
 ### 4.4 DeepSeekV3 Cell 调用栈诊断
 
@@ -213,12 +214,12 @@ kernel launch         210
 | `SwiGlu` | `ops.swiglu` | 输入 |
 | `aclnnGather` | `mint.gather` | 数据输入、index 输入 |
 | `aclnnDiv` | `mint.div.TensorTensor` | 除数输入、输出 |
-| `aclnnIndexPutImpl` | — | inplace 索引写，不建 IR 节点 |
+| `aclnnIndexPutImpl` | `Tensor.__setitem__.TensorIndex` | 函数化成共享 Storage 的 SSA 版本 |
 | `aclnnNeTensor` | `mint.ne` | 不可微 |
 | `aclnnInplaceOne` | `mint.ones` / `mint.ones_like` | source / 无 |
 | `aclnnArange` | `mint.arange` | source op，无可微输入 |
 | `aclnnRepeat` | `Tensor.repeat` | 无 |
-| `aclnnInplaceScatterValue` | — | inplace 索引写，不建 IR 节点 |
+| `aclnnInplaceScatterValue` | `Tensor.scatter_` | 函数化成共享 Storage 的 SSA 版本 |
 | `aclnnRemainderTensorScalar` | `mint.remainder.TensorScalar` | 无 |
 | `aclnnDivs` | `mint.div.TensorScalar` | 无 |
 | `aclnnInplaceZero` | `mint.zeros` | source op |
@@ -242,11 +243,12 @@ kernel launch         210
 42 项就构造完整数据流。
 
 目录检查要求 observed set 与 catalog set 完全相等。本次 runtime 结果是 42 / 42：
-`missing_from_catalog=[]`，`catalog_not_observed=[]`。39 类映射到有严格规则的逻辑算子；
-2 类是当前 SSA IR 不支持的 mutation，1 类是 view materialization 内部 copy。
+`missing_from_catalog=[]`，`catalog_not_observed=[]`。41 类映射到有严格规则的逻辑算子；
+1 类是 view materialization 内部 copy。
 
 同一份 profiler 的 PyNative frontend trace 还观察到 47 类 task，也完成 47 / 47 闭包：
-41 类映射逻辑算子，3 类是 mutation，3 类是 profiler/autograd 内部汇总事件。frontend
+44 类映射逻辑算子，其中 3 类 mutation 被函数化；3 类是 profiler/autograd 内部
+汇总事件。frontend
 层能够说明 `aclnnInplaceMaskedFillScalar` 实际对应非 inplace 的
 `Tensor.masked_fill`，避免仅凭 ACL 名称误判。
 
@@ -266,16 +268,46 @@ CumsumExt          ArgSort            FloorDivScalar      MaxDim
 Exp                Log
 ```
 
-3 类 mutation 是 `TensorSetItem`、`InplaceScatterValue`、`InplaceAddExt`；3 类内部
-事件是空名调度事件、`DoViewGrad`、`View Operators` 汇总桶。
+3 类 mutation 是 `TensorSetItem`、`InplaceScatterValue`、`InplaceAddExt`；它们进入
+GraphIR 时生成新的 SSA Tensor ID，但共享原 Storage。3 类内部事件是空名调度事件、
+`DoViewGrad`、`View Operators` 汇总桶。
 
 为了解开 `View Operators` 汇总桶，验证器还读取同一 trace 的 `RunOp` 层。这里观察到
-51 类、209 次调用，目录闭包为 51 / 51；其中 47 类映射逻辑算子，3 类是 mutation，
-1 类是内部 copy。`Reshape`、`TransposeExtView`、`SelectExtView`、
+51 类、209 次调用，目录闭包为 51 / 51；其中 50 类映射逻辑算子，1 类是内部 copy。
+`Reshape`、`TransposeExtView`、`SelectExtView`、
 `SplitWithSizeView`、`SplitTensorView`、`ExpandDimsView`、`SliceExtView` 等 view
 名字因此不再被汇总桶隐藏，也都有显式空保存规则。
 
-### 4.6 代表性 DeepSeek 子图的 IR 存活分析
+### 4.6 完整真实模型 GraphIR 与保存集合验证
+
+验证器在真实 forward 内捕获公共算子调用和 Tensor 边，得到：
+
+| 指标 | 结果 |
+|---|---:|
+| `OpSpec` | 239 |
+| `TensorSpec` | 309 |
+| Graph 输入 / 输出 | 38 / 1 |
+| 唯一 activation Storage | 183 |
+| 真实 / 模拟保存 activation | 92 / 92 |
+| 保存集合缺失 / 多余 / 无法归属 | 0 / 0 / 0 |
+| Storage-aware 前向峰值 | 1,647,400 bytes |
+
+比较的是 92 个 Tensor ID 的集合，不只是保存次数。view 和 mutation SSA 版本通过
+`storage_id` 共享底层分配，因此不会重复计算整块 activation。
+
+通用规则按局部 `requires_grad` 推导时，有 8 个算子实例的 selector 与真实 tape
+不同；真实捕获图使用 `OpSpec.saved_for_backward` 记录 hook 结果，因此最终保存集合
+仍是逐 Tensor 精确一致。该诊断提醒我们：脱离 execution trace 的规则 variant 还需
+继续表达全局 grad mask。
+
+捕获器与 profiler 还进行了独立计数交叉验证。唯一非一一映射项是 `Zeros`：profiler
+的第二次 `aclnnInplaceZero` 是后端内部输出初始化，不对应第二个公共 `mint.zeros`
+调用。另有 32 个没有独立 kernel 的 eager 语义算子由捕获 trace 补齐。
+
+详细实现见
+[真实模型到完整 GraphIR：实现与验证](13-real-model-graph-ir-capture.md)。
+
+### 4.7 代表性 DeepSeek 子图的 IR 存活分析
 
 手工构造下面的最小 DeepSeek FFN / residual 子图：
 
@@ -299,9 +331,11 @@ allocator 峰值作数值比较。
 - 确实使用真实 DeepSeekV3 PyNative 模型类；
 - 同时包含 MLA、dense MLP 和 MoE 层；
 - 参数已初始化，全部参数得到有限且非零的梯度；
-- 51 条 primitive/function 规则齐备，其中 45 条独立反向探针与真实运行一致；
+- 56 条 primitive/function 规则齐备，其中 45 条独立反向探针与真实运行一致；
 - 117 个保存事件带有 Cell 调用栈诊断信息；
 - profiler 的 42 类 runtime API、47 类 frontend task、51 类 RunOp 三层目录都完整闭包；
+- 自动捕获 239 个真实算子和 309 个 Tensor，生成结构合法的完整 GraphIR；
+- 92 个真实保存 activation 与模拟保存集合逐 Tensor 一致；
 - 代表性 GraphIR 的 5 个算子全部完成存活分析；
 - DP、TP、PP、EP、CP 均为 1。
 
@@ -309,17 +343,15 @@ allocator 峰值作数值比较。
 
 这次测试也暴露出下一步的清晰边界：
 
-1. 还没有把完整 MindFormers 模型自动转换成 `GraphIR`。
-2. profiler 的 kernel API 与 MindSpore 前端 primitive 不是严格一一对应；当前三层
-   目录已处理全部 observed 类型，但自动导图仍需按调用实例恢复 Tensor ID 和逻辑边。
-3. `TensorSetItem`、`scatter_`、inplace add 等 mutation 暂不进入最小 SSA IR；精确
-   模拟它们需要 Tensor/Storage 别名、版本与 mutation 语义。
-4. FlashAttention layout、dtype、MoE 算法、chunked/vocab-parallel loss 等其他分支
+1. 当前图是一组具体输入和配置下的 execution trace；未执行的 Python 分支需要换输入
+   或配置再次采集。
+2. FlashAttention layout、dtype、MoE 算法、chunked/vocab-parallel loss 等其他分支
    仍需要各自的规则 variant。
-5. 当前 liveness 只扫描 forward，反向释放时点、Tensor/Storage 别名与完整
+3. 当前 liveness 只扫描 forward；Tensor/Storage 别名已经覆盖，但反向释放时点与完整
    forward-backward 峰值仍未实现。
-6. 没有 rank placement、collective/point-to-point 通信和并行调度，因此不能模拟
+4. 没有 kernel workspace、allocator 对齐、碎片和 reserved memory。
+5. 没有 rank placement、collective/point-to-point 通信和并行调度，因此不能模拟
    多卡 DeepSeekV3。
 
-合理的下一步不是直接尝试 671B 多卡，而是采集完整的 MindSpore primitive 数据流并
-生成 `GraphIR`，让已验证的 primitive 规则自动进入完整图分析。
+合理的下一步是加入显式 backward 顺序，按真实反向消费逐项释放 saved Tensor，再扩展
+并行 placement 与通信事件。

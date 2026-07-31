@@ -1,13 +1,13 @@
 {
   "schema_version": "1.0",
   "capture_kind": "mindspore-pynative-saved-tensors-hooks",
-  "captured_at": "2026-07-30T08:55:37.864890+00:00",
+  "captured_at": "2026-07-30T09:49:33.514533+00:00",
   "environment": {
     "python": "3.11.4",
     "mindspore": "2.10.0",
     "mindformers": "1.9.0",
     "device_target": "Ascend",
-    "physical_device_id": 0,
+    "physical_device_id": 6,
     "mindformers_commit": "9db7b2d0186d7263c4a3d2736a8d3354ca17a3e3"
   },
   "assumptions": {
@@ -570,7 +570,7 @@
           "dtype": "Float32",
           "numel": 2,
           "nbytes": 8,
-          "selector": "auxiliary[0]"
+          "selector": "output[1]"
         }
       ],
       "unpack_order": [

@@ -32,8 +32,19 @@ def _tensor(
     role: TensorRole = TensorRole.ACTIVATION,
     shape: tuple[int, ...] = (2, 2),
     dtype: DType = DType.FLOAT32,
+    requires_grad: bool = True,
+    storage_id: str | None = None,
+    storage_nbytes: int | None = None,
 ) -> TensorSpec:
-    return TensorSpec(tensor_id, shape, dtype, role)
+    return TensorSpec(
+        tensor_id,
+        shape,
+        dtype,
+        role,
+        requires_grad,
+        storage_id,
+        storage_nbytes,
+    )
 
 
 def test_tensor_size_is_shape_times_dtype_width():
@@ -87,20 +98,21 @@ def test_forward_liveness_releases_dead_add_result_and_keeps_swiglu_input():
     assert result.peak_op_id == "add-0"
 
 
-def test_fused_rms_norm_counts_runtime_observed_rstd_auxiliary():
+def test_fused_rms_norm_saves_its_real_rstd_output():
     graph = GraphIR(
         name="rms-norm",
         tensors=(
             _tensor("x", role=TensorRole.INPUT, shape=(2, 4)),
             _tensor("weight", role=TensorRole.PARAMETER, shape=(4,)),
             _tensor("y", role=TensorRole.OUTPUT, shape=(2, 4)),
+            _tensor("rstd", shape=(2, 1)),
         ),
         ops=(
             OpSpec(
                 "rms-0",
                 OPS_RMS_NORM,
                 ("x", "weight"),
-                ("y",),
+                ("y", "rstd"),
             ),
         ),
         inputs=("x", "weight"),
@@ -116,10 +128,100 @@ def test_fused_rms_norm_counts_runtime_observed_rstd_auxiliary():
     assert snapshot.saved_for_backward == (
         "x",
         "weight",
-        "rms-0::saved::rstd",
+        "rstd",
     )
     assert snapshot.activation_bytes_after_op == 72
     assert result.peak_activation_bytes == 72
+
+
+def test_view_tensors_share_one_storage_allocation():
+    graph = GraphIR(
+        name="view-storage",
+        tensors=(
+            _tensor(
+                "x",
+                role=TensorRole.INPUT,
+                shape=(2, 4),
+                storage_id="storage:x",
+                storage_nbytes=32,
+            ),
+            _tensor(
+                "view",
+                role=TensorRole.OUTPUT,
+                shape=(4, 2),
+                storage_id="storage:x",
+                storage_nbytes=32,
+            ),
+        ),
+        ops=(
+            OpSpec(
+                "reshape",
+                OperatorKey("mindspore", "mint.reshape"),
+                ("x",),
+                ("view",),
+            ),
+        ),
+        inputs=("x",),
+        outputs=("view",),
+    )
+
+    result = simulate_forward_liveness(
+        graph,
+        build_mindspore_operator_registry(),
+    )
+
+    assert result.peak_activation_bytes == 32
+
+
+def test_runtime_saved_tensor_observation_overrides_static_rule():
+    graph = GraphIR(
+        name="runtime-save-override",
+        tensors=(
+            _tensor("x", role=TensorRole.INPUT),
+            _tensor("y", role=TensorRole.OUTPUT),
+        ),
+        ops=(
+            OpSpec(
+                "swiglu",
+                OPS_SWIGLU,
+                ("x",),
+                ("y",),
+                saved_for_backward=(),
+            ),
+        ),
+        inputs=("x",),
+        outputs=("y",),
+    )
+
+    result = simulate_forward_liveness(
+        graph,
+        build_mindspore_operator_registry(),
+    )
+
+    assert result.snapshots[0].saved_for_backward == ()
+    assert result.snapshots[0].released == ("x",)
+
+
+def test_graph_rejects_unknown_runtime_saved_tensor():
+    with pytest.raises(GraphValidationError, match="saves unknown tensor"):
+        GraphIR(
+            name="invalid-runtime-save",
+            tensors=(
+                _tensor("x", role=TensorRole.INPUT),
+                _tensor("y", role=TensorRole.OUTPUT),
+            ),
+            ops=(
+                OpSpec(
+                    "swiglu",
+                    OPS_SWIGLU,
+                    ("x",),
+                    ("y",),
+                    saved_for_backward=("missing",),
+                ),
+            ),
+            inputs=("x",),
+            outputs=("y",),
+        )
 
 
 def test_unregistered_operator_fails_loudly():

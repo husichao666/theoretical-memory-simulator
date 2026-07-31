@@ -399,7 +399,7 @@ rule = registry.require(op.operator)
 1. 定义 MindSpore primitive/function 的 `OperatorKey`；
 2. 把真实探测结果写成框架无关的 `BackwardSaveRule`。
 
-当前共有 51 条规则。下面是最初子图中最常用的一组：
+当前共有 56 条规则。下面是最初子图中最常用的一组：
 
 | 算子 | 反向保存 |
 |---|---|
@@ -415,7 +415,7 @@ rule = registry.require(op.operator)
 | `ops.swiglu` | `input[0]` |
 
 Cell 规则已从核心库移除。`FusedRMSNorm`、`FusedSwiGlu` 分别下沉为
-`ops.rms_norm`、`ops.swiglu` primitive。完整 51 条规则、42 类 runtime API、47 类
+`ops.rms_norm`、`ops.swiglu` primitive。完整 56 条规则、42 类 runtime API、47 类
 frontend task、51 类 RunOp 的映射和 mutation 边界见
 [MindFormers DeepSeekV3 单卡验证](12-deepseekv3-single-card-validation.md)。
 
@@ -772,11 +772,13 @@ API、47 类 PyNative frontend task 和 51 类 RunOp 都已完成严格目录闭
    看“保存输入/输出”如何从具体 Tensor ID 中抽象出来。
 4. [`frameworks/mindformers.py`](../src/theoretical_memory_sim/frameworks/mindformers.py)
    看具体框架怎样填充规则。
-5. [`ir/liveness.py`](../src/theoretical_memory_sim/ir/liveness.py)
+5. [`capture/model_ir.py`](../src/theoretical_memory_sim/capture/model_ir.py)
+   看真实 PyNative 调用怎样产生 Tensor、Storage、Op 和保存集合。
+6. [`ir/liveness.py`](../src/theoretical_memory_sim/ir/liveness.py)
    带着最小图逐行推演 live、saved 和 remaining users。
-6. [`capture/operator_probe.py`](../src/theoretical_memory_sim/capture/operator_probe.py)
+7. [`capture/operator_probe.py`](../src/theoretical_memory_sim/capture/operator_probe.py)
    最后看规则是怎样用真实运行校验的。
-7. [`tests/test_mindformers_operator_rules.py`](../tests/test_mindformers_operator_rules.py)
+8. [`tests/test_mindformers_operator_rules.py`](../tests/test_mindformers_operator_rules.py)
    看探针结果怎样约束规则库。
 
 ---
@@ -787,7 +789,7 @@ API、47 类 PyNative frontend task 和 51 类 RunOp 都已完成严格目录闭
 
 - 只支持具体整数 shape，没有 symbolic shape；
 - 只走到 forward 结束，没有执行 backward 并逐个释放 saved Tensor；
-- Tensor 和物理 Storage 尚未分离，不能精确处理 view/alias；
+- Tensor 和 Storage 已分离，已覆盖本次真实路径中的 view/alias 和 mutation SSA 版本；
 - 没有临时 workspace 和 kernel 内部瞬时内存；
 - 没有 allocator 对齐、碎片和 reserved memory；
 - 没有重计算、通信、流水调度和并行 placement；
@@ -807,5 +809,5 @@ API、47 类 PyNative frontend task 和 51 类 RunOp 都已完成严格目录闭
 
 这样我们就能从“forward 峰值”推进到“完整训练 step 的 activation 时间线”。
 
-在这一步稳定以后，再引入 Tensor/Storage 分离，处理 view、alias 和真实字节去重。这个顺序能避免同时
-引入两套复杂度，也方便用现在的最小测试持续验证行为。
+Tensor/Storage 分离已经在真实模型捕获中落地。下一步直接扩展 backward 事件和 saved
+Tensor 的逐项释放，继续复用现在的 Storage 去重模型。

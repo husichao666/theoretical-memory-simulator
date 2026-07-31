@@ -48,7 +48,8 @@ DMA 性能；它回答的是：
 9. [最小 IR 与 MindFormers 算子规则](docs/10-minimal-ir-and-operator-rules.md)
 10. [最小 IR：架构与代码走读](docs/11-minimal-ir-architecture-and-code-walkthrough.md)
 11. [MindFormers DeepSeekV3 单卡验证](docs/12-deepseekv3-single-card-validation.md)
-12. [接口骨架](src/theoretical_memory_sim/contracts.py)
+12. [真实模型到完整 GraphIR：实现与验证](docs/13-real-model-graph-ir-capture.md)
+13. [接口骨架](src/theoretical_memory_sim/contracts.py)
 
 ## 最小主链
 
@@ -86,10 +87,12 @@ GraphIR
 - 框架无关的 `TensorSpec + OpSpec + GraphIR`；
 - Graph 引用、single-producer 和拓扑顺序校验；
 - 框架无关的反向保存规则模型与严格注册表；
-- 51 条 MindSpore primitive/function 保存规则：45 条反向实测，6 条 source/不可微规则经源码确认；
+- 56 条 MindSpore primitive/function 保存规则，其中 45 条由独立反向探针实测；
 - DeepSeekV3 forward profiler 的 42 类 runtime API、47 类 frontend task、51 类 RunOp 均已完整闭包；
 - Cell 仅用于调用栈归属诊断，不进入规则库和内存计算；
-- forward activation liveness 扫描和峰值统计。
+- 从真实 MindFormers PyNative 模型自动捕获完整 `GraphIR`；
+- view/alias 和 mutation SSA 版本共享 Storage，按唯一 Storage 计算前向峰值；
+- 真实模型捕获到的 92 个反向保存激活与模拟结果逐 Tensor 一致。
 
 运行测试：
 
@@ -114,4 +117,4 @@ python scripts/validate_deepseekv3_minimal_ir.py \
   --output /tmp/deepseekv3-minimal-ir-report.json
 ```
 
-完整 backward 生命周期、Tensor/Storage 分离、并行与重计算策略仍属于后续实现。
+完整 backward 生命周期、并行与重计算策略仍属于后续实现。

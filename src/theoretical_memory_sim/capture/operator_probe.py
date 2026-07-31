@@ -349,7 +349,7 @@ def build_mindspore_operator_probe_cases() -> tuple[OperatorProbeCase, ...]:
         ),
         OperatorProbeCase(
             "mindspore.ops.rms_norm",
-            lambda value, scale: ops.rms_norm(value, scale, 1e-6)[0],
+            lambda value, scale: ops.rms_norm(value, scale, 1e-6),
             (x, rms_weight),
             (0, 1),
         ),

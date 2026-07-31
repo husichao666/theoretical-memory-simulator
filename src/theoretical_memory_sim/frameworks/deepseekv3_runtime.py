@@ -83,10 +83,10 @@ DEEPSEEKV3_FORWARD_RUNTIME_CATALOG = (
     _op("SwiGlu", mf.OPS_SWIGLU),
     _op("aclnnGather", mf.MINT_GATHER),
     _op("aclnnDiv", mf.MINT_DIV),
-    _non_ir(
+    _op(
         "aclnnIndexPutImpl",
-        ProfileDisposition.UNSUPPORTED_MUTATION,
-        "kernel for TensorSetItem; minimal SSA IR has no alias/mutation model",
+        mf.TENSOR_SETITEM_TENSOR_INDEX,
+        note="TensorSetItem is functionalized to a new SSA tensor version",
     ),
     _op("aclnnNeTensor", mf.MINT_NE),
     _op(
@@ -97,10 +97,10 @@ DEEPSEEKV3_FORWARD_RUNTIME_CATALOG = (
     ),
     _op("aclnnArange", mf.MINT_ARANGE),
     _op("aclnnRepeat", mf.MINT_REPEAT),
-    _non_ir(
+    _op(
         "aclnnInplaceScatterValue",
-        ProfileDisposition.UNSUPPORTED_MUTATION,
-        "kernel for Tensor.scatter_; minimal SSA IR has no mutation model",
+        mf.TENSOR_SCATTER_INPLACE,
+        note="Tensor.scatter_ is functionalized to a new SSA tensor version",
     ),
     _op("aclnnRemainderTensorScalar", mf.MINT_REMAINDER_SCALAR),
     _op("aclnnDivs", mf.MINT_DIV_SCALAR),
@@ -157,10 +157,11 @@ DEEPSEEKV3_FORWARD_FRONTEND_CATALOG = (
     _op("AddScalar", mf.MINT_ADD_SCALAR),
     _op("Swiglu", mf.OPS_SWIGLU),
     _op("Div", mf.MINT_DIV),
-    _non_ir(
+    _op(
         "TensorSetItem",
-        ProfileDisposition.UNSUPPORTED_MUTATION,
-        "indexed assignment needs alias/version semantics",
+        mf.TENSOR_SETITEM,
+        mf.TENSOR_SETITEM_TENSOR_INDEX,
+        note="indexed assignment is functionalized to a new SSA tensor version",
     ),
     _op("NotEqual", mf.MINT_NE),
     _op("Arange", mf.MINT_ARANGE),
@@ -169,7 +170,14 @@ DEEPSEEKV3_FORWARD_FRONTEND_CATALOG = (
     _op("GatherD", mf.MINT_GATHER),
     _op("HistcExt", mf.MINT_HISTC),
     _op("Divs", mf.MINT_DIV_SCALAR),
-    _op("Zeros", mf.MINT_ZEROS),
+    _op(
+        "Zeros",
+        mf.MINT_ZEROS,
+        note=(
+            "frontend aggregate also includes aclnnInplaceZero launches used "
+            "internally to initialize outputs"
+        ),
+    ),
     _op("Ones", mf.MINT_ONES),
     _op("TrilExt", mf.MINT_TRIL),
     _op("IndexSelect", mf.MINT_INDEX_SELECT),
@@ -179,20 +187,20 @@ DEEPSEEKV3_FORWARD_FRONTEND_CATALOG = (
     _op("Dense", mf.OPS_LINEAR),
     _op("Sigmoid", mf.MINT_SIGMOID),
     _op("OnesLikeExt", mf.MINT_ONES_LIKE),
-    _non_ir(
+    _op(
         "InplaceScatterValue",
-        ProfileDisposition.UNSUPPORTED_MUTATION,
-        "Tensor.scatter_ needs alias/version semantics",
+        mf.TENSOR_SCATTER_INPLACE,
+        note="in-place scatter is functionalized to a new SSA tensor version",
     ),
     _op("MaskedFillScalar", mf.OPS_MASKED_FILL),
     _op("RemainderTensorScalar", mf.MINT_REMAINDER_SCALAR),
-    _non_ir(
+    _op(
         "InplaceAddExt",
-        ProfileDisposition.UNSUPPORTED_MUTATION,
-        "in-place add needs alias/version semantics",
+        mf.TENSOR_ADD_INPLACE,
+        note="in-place add is functionalized to a new SSA tensor version",
     ),
     _op("CumsumExt", mf.MINT_CUMSUM),
-    _op("ArgSort", mf.MINT_SORT),
+    _op("ArgSort", mf.MINT_ARGSORT),
     _op("FloorDivScalar", mf.MINT_FLOOR_DIVIDE),
     _op("MaxDim", mf.MINT_MAX_DIM),
     _op("Exp", mf.MINT_EXP),
@@ -230,7 +238,14 @@ DEEPSEEKV3_FORWARD_RUN_OP_CATALOG = (
     _op("FlashAttentionScore", mf.OPS_FLASH_ATTENTION_SCORE),
     _op("GatherD", mf.MINT_GATHER),
     _op("HistcExt", mf.MINT_HISTC),
-    _op("Zeros", mf.MINT_ZEROS),
+    _op(
+        "Zeros",
+        mf.MINT_ZEROS,
+        note=(
+            "RunOp aggregate also includes aclnnInplaceZero launches used "
+            "internally to initialize outputs"
+        ),
+    ),
     _op("GroupedMatmul", mf.OPS_GROUPED_MATMUL),
     _op("SliceExtView", mf.MINT_SLICE),
     _op("aclnnIndex", mf.MINT_INDEX),
@@ -243,21 +258,21 @@ DEEPSEEKV3_FORWARD_RUN_OP_CATALOG = (
     _op("Dense", mf.OPS_LINEAR),
     _op("Sigmoid", mf.MINT_SIGMOID),
     _op("OnesLikeExt", mf.MINT_ONES_LIKE),
-    _non_ir(
+    _op(
         "tensor.scatter_",
-        ProfileDisposition.UNSUPPORTED_MUTATION,
-        "Tensor.scatter_ needs alias/version semantics",
+        mf.TENSOR_SCATTER_INPLACE,
+        note="in-place scatter is functionalized to a new SSA tensor version",
     ),
     _op("tensor.unsqueeze", mf.MINT_UNSQUEEZE),
     _op("tensor.masked_fill", mf.OPS_MASKED_FILL),
     _op("tensor.__mod__", mf.MINT_REMAINDER_SCALAR),
-    _non_ir(
+    _op(
         "tensor.add_",
-        ProfileDisposition.UNSUPPORTED_MUTATION,
-        "in-place add needs alias/version semantics",
+        mf.TENSOR_ADD_INPLACE,
+        note="in-place add is functionalized to a new SSA tensor version",
     ),
     _op("CumsumExt", mf.MINT_CUMSUM),
-    _op("ArgSort", mf.MINT_SORT),
+    _op("ArgSort", mf.MINT_ARGSORT),
     _op("Exp", mf.MINT_EXP),
     _op("Log", mf.MINT_LOG),
     _non_ir(
@@ -265,10 +280,10 @@ DEEPSEEKV3_FORWARD_RUN_OP_CATALOG = (
         ProfileDisposition.FRAMEWORK_INTERNAL,
         "backend copy exposed as a RunOp event",
     ),
-    _non_ir(
+    _op(
         "aclnnInplaceIndexPut",
-        ProfileDisposition.UNSUPPORTED_MUTATION,
-        "TensorSetItem backend needs alias/version semantics",
+        mf.TENSOR_SETITEM_TENSOR_INDEX,
+        note="TensorSetItem is functionalized to a new SSA tensor version",
     ),
 )
 

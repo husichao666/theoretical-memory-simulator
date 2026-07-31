@@ -190,6 +190,22 @@ def _run_model_forward_backward(
     )
 
     weights = tuple(model.trainable_params())
+    from theoretical_memory_sim.capture import MindSporeModelIRCapture
+    from theoretical_memory_sim.frameworks.mindformers import (
+        build_mindspore_operator_registry,
+    )
+
+    graph_capture = MindSporeModelIRCapture(
+        "deepseek-v3-tiny-training-forward",
+        root_cell=model,
+    )
+    graph_capture.register_input("input_ids", input_ids)
+    graph_capture.register_input("labels", labels)
+    graph_capture.register_input("loss_mask", loss_mask)
+    graph_capture.register_input("position_ids", position_ids)
+    for parameter in weights:
+        graph_capture.register_parameter(parameter.name, parameter)
+    captured_forward_outputs: list[Any] = []
     weight_pointers = {
         _pointer(parameter): parameter.name
         for parameter in weights
@@ -250,6 +266,7 @@ def _run_model_forward_backward(
                 raise RuntimeError("MindSpore Cell call stack became unbalanced")
 
     def pack_hook(tensor: Any) -> tuple[Any, Any, int]:
+        graph_capture.observe_saved_tensor(tensor)
         index = len(packed)
         pointer = _pointer(tensor)
         parameter_name = weight_pointers.get(pointer)
@@ -282,14 +299,17 @@ def _run_model_forward_backward(
         mask: Any,
         positions: Any,
     ) -> Any:
-        with ms.saved_tensors_hooks(pack_hook, unpack_hook):
-            output = model(
-                input_ids=tokens,
-                labels=targets,
-                loss_mask=mask,
-                position_ids=positions,
-            )
-            return output[0] if isinstance(output, tuple) else output
+        with graph_capture:
+            with ms.saved_tensors_hooks(pack_hook, unpack_hook):
+                output = model(
+                    input_ids=tokens,
+                    labels=targets,
+                    loss_mask=mask,
+                    position_ids=positions,
+                )
+                loss = output[0] if isinstance(output, tuple) else output
+                captured_forward_outputs.append(loss)
+                return loss
 
     ms.runtime.reset_peak_memory_stats()
     before = _memory_stats(ms)
@@ -418,6 +438,12 @@ def _run_model_forward_backward(
     for record in packed:
         record.pop("_pointer")
 
+    graph = graph_capture.build_graph(captured_forward_outputs[-1])
+    graph_validation = graph_capture.validate(
+        graph,
+        build_mindspore_operator_registry(),
+    )
+
     return {
         "loss": float(loss.asnumpy()),
         "gradient_tensors": len(gradient_arrays),
@@ -484,6 +510,7 @@ def _run_model_forward_backward(
         ],
         "memory_before": before,
         "memory_after": after,
+        "captured_graph_ir": graph_capture.summary(graph_validation),
     }
 
 
@@ -671,6 +698,78 @@ def _rerun_independent_save_probes() -> dict[str, Any]:
     }
 
 
+def _compare_captured_ir_to_profile(
+    captured_graph: dict[str, Any],
+    forward_profile: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare semantic capture with the profiler's logical RunOp counts.
+
+    Most PyNative RunOp events map one-to-one to public operator calls.  The
+    ``Zeros`` aggregate is the exception in this model: ``aclnnInplaceZero``
+    is also launched as an internal output initializer, so the profiler can
+    contain additional Zeros events that have no semantic graph node.
+    """
+
+    from theoretical_memory_sim.frameworks.deepseekv3_runtime import (
+        DEEPSEEKV3_FORWARD_RUN_OP_CATALOG,
+        ProfileDisposition,
+    )
+
+    internal_names = {
+        entry.name
+        for entry in DEEPSEEKV3_FORWARD_RUN_OP_CATALOG
+        if entry.disposition is ProfileDisposition.FRAMEWORK_INTERNAL
+    }
+    observed = {
+        item["name"]: item["calls"]
+        for item in forward_profile["run_ops"]
+        if item["name"] not in internal_names
+    }
+    captured = captured_graph["run_op_counts"]
+    captured_kernel_backed = {
+        name: captured.get(name, 0)
+        for name in observed
+    }
+    semantic_only = {
+        name: count
+        for name, count in captured.items()
+        if name not in observed
+    }
+    raw_mismatches = {
+        name: {
+            "captured": captured_kernel_backed[name],
+            "profiled": observed[name],
+        }
+        for name in observed
+        if captured_kernel_backed[name] != observed[name]
+    }
+    explained_backend_excess = {}
+    zeros = raw_mismatches.get("Zeros")
+    if zeros is not None and zeros["profiled"] > zeros["captured"]:
+        explained_backend_excess["Zeros"] = {
+            **zeros,
+            "excess": zeros["profiled"] - zeros["captured"],
+            "reason": (
+                "aclnnInplaceZero is also used as an internal output "
+                "initializer; only public mint.zeros calls belong in GraphIR"
+            ),
+        }
+    mismatches = {
+        name: counts
+        for name, counts in raw_mismatches.items()
+        if name not in explained_backend_excess
+    }
+    return {
+        "profiled_logical_run_op_calls": sum(observed.values()),
+        "captured_kernel_backed_calls": sum(captured_kernel_backed.values()),
+        "captured_semantic_only_calls": sum(semantic_only.values()),
+        "semantic_only_counts": semantic_only,
+        "explained_backend_excess": explained_backend_excess,
+        "count_mismatches": mismatches,
+        "complete": not mismatches,
+    }
+
+
 def _simulate_deepseek_mlp_ir() -> dict[str, Any]:
     """Exercise liveness on a DeepSeek-style RMSNorm/MLP/residual subgraph."""
 
@@ -700,7 +799,13 @@ def _simulate_deepseek_mlp_ir() -> dict[str, Any]:
         shape: tuple[int, ...],
         role: TensorRole = TensorRole.ACTIVATION,
     ) -> TensorSpec:
-        return TensorSpec(tensor_id, shape, DType.FLOAT32, role)
+        return TensorSpec(
+            tensor_id,
+            shape,
+            DType.FLOAT32,
+            role,
+            requires_grad=True,
+        )
 
     graph = GraphIR(
         name="deepseek-v3-mlp-block",
@@ -710,6 +815,7 @@ def _simulate_deepseek_mlp_ir() -> dict[str, Any]:
             tensor("gate_weight", (hidden, ffn * 2), TensorRole.PARAMETER),
             tensor("down_weight", (ffn, hidden), TensorRole.PARAMETER),
             tensor("normed", (batch, sequence, hidden)),
+            tensor("rstd", (batch, sequence, 1)),
             tensor("gate_up", (batch, sequence, ffn * 2)),
             tensor("activated", (batch, sequence, ffn)),
             tensor("projected", (batch, sequence, hidden)),
@@ -720,7 +826,7 @@ def _simulate_deepseek_mlp_ir() -> dict[str, Any]:
                 "rmsnorm",
                 OPS_RMS_NORM,
                 ("x", "norm_weight"),
-                ("normed",),
+                ("normed", "rstd"),
             ),
             OpSpec(
                 "gate-up",
@@ -802,11 +908,18 @@ def main() -> int:
         bool(np.count_nonzero(parameter.asnumpy()))
         for parameter in parameters
     )
-    forward_operator_profile = (
-        _profile_forward_operators(ms, np, model, args.profile_dir)
-        if args.profile_dir is not None
-        else None
-    )
+    forward_operator_profile = None
+    if args.profile_dir is not None:
+        profile_model = DeepseekV3ForCausalLM(config)
+        profile_model.set_train(True)
+        profile_model.init_states()
+        forward_operator_profile = _profile_forward_operators(
+            ms,
+            np,
+            profile_model,
+            args.profile_dir,
+        )
+        del profile_model
 
     report = {
         "schema_version": "1.0",
@@ -829,7 +942,7 @@ def main() -> int:
             "expert_parallel": False,
             "context_parallel": False,
             "communication_liveness": False,
-            "automatic_model_to_graph_ir": False,
+            "automatic_model_to_graph_ir": True,
             "forward_runtime_operator_inventory": (
                 forward_operator_profile is not None
             ),
@@ -882,6 +995,14 @@ def main() -> int:
         "representative_ir_liveness": _simulate_deepseek_mlp_ir(),
     }
     model_result = report["full_model_forward_backward"]
+    captured_graph = model_result["captured_graph_ir"]
+    if forward_operator_profile is not None:
+        report["captured_ir_profile_comparison"] = (
+            _compare_captured_ir_to_profile(
+                captured_graph,
+                forward_operator_profile,
+            )
+        )
     probe_result = report["independent_save_probes"]
     ir_result = report["representative_ir_liveness"]
     parallel_sizes = (
@@ -904,6 +1025,14 @@ def main() -> int:
         "gradients_finite": model_result["finite_gradients"],
         "nonzero_gradients_present": model_result["nonzero_gradient_tensors"] > 0,
         "independent_save_probes_match": probe_result["all_match"],
+        "complete_graph_ir_captured": (
+            captured_graph["op_count"] > 0
+            and captured_graph["tensor_count"] > captured_graph["op_count"]
+            and captured_graph["graph_output_count"] > 0
+        ),
+        "captured_saved_tensor_simulation_matches": (
+            captured_graph["saved_tensor_sets_match"]
+        ),
         "representative_ir_completed": (
             len(ir_result["snapshots"]) == ir_result["op_count"]
             and ir_result["peak_activation_bytes"] > 0
@@ -924,6 +1053,9 @@ def main() -> int:
         checks["forward_run_op_catalog_complete"] = (
             forward_operator_profile["run_op_catalog_coverage"]["complete"]
         )
+        checks["captured_ir_matches_profile_counts"] = report[
+            "captured_ir_profile_comparison"
+        ]["complete"]
     checks["all_passed"] = all(checks.values())
     report["checks"] = checks
 

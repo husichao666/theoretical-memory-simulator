@@ -211,7 +211,7 @@ def test_all_probed_rules_match_saved_tensor_fixture():
         assert probe["backward_completed"]
 
 
-def test_unprobed_source_or_nondifferentiable_rules_save_nothing():
+def test_unprobed_rules_are_explicitly_registered():
     observed = _observed_operators()
     unprobed = {
         _probe_name(rule): rule
@@ -221,13 +221,26 @@ def test_unprobed_source_or_nondifferentiable_rules_save_nothing():
 
     assert set(unprobed) == {
         "mindspore.mint.arange",
+        "mindspore.mint.argsort",
         "mindspore.mint.floor_divide",
         "mindspore.mint.histc",
         "mindspore.mint.ne",
         "mindspore.mint.ones",
         "mindspore.mint.zeros",
+        "mindspore.Tensor.__setitem__",
+        "mindspore.Tensor.__setitem__.TensorIndex",
+        "mindspore.Tensor.scatter_",
+        "mindspore.Tensor.add_",
     }
-    assert all(not rule.saved_tensors for rule in unprobed.values())
+    assert all(
+        rule.operator.name
+        in {
+            "Tensor.__setitem__.TensorIndex",
+            "Tensor.scatter_",
+        }
+        or not rule.saved_tensors
+        for rule in unprobed.values()
+    )
 
 
 def test_runtime_api_catalog_is_an_exact_42_api_closure():
@@ -277,7 +290,7 @@ def test_every_logical_runtime_operator_has_a_registry_rule():
         if entry.disposition is ProfileDisposition.OPERATOR_RULE
     ]
 
-    assert len(entries) == 39
+    assert len(entries) == 41
     for entry in entries:
         for operator in entry.operators:
             assert registry.require(operator).operator == operator
@@ -290,7 +303,7 @@ def test_internal_runtime_kernels_are_not_registered_as_fake_operators():
         if entry.disposition is not ProfileDisposition.OPERATOR_RULE
     ]
 
-    assert len(entries) == 3
+    assert len(entries) == 1
     assert all(not entry.operators for entry in entries)
 
 
@@ -302,7 +315,7 @@ def test_every_logical_frontend_task_has_a_registry_rule():
         if entry.disposition is ProfileDisposition.OPERATOR_RULE
     ]
 
-    assert len(entries) == 41
+    assert len(entries) == 44
     for entry in entries:
         for operator in entry.operators:
             assert registry.require(operator).operator == operator
@@ -316,7 +329,7 @@ def test_every_logical_run_op_has_a_registry_rule():
         if entry.disposition is ProfileDisposition.OPERATOR_RULE
     ]
 
-    assert len(entries) == 47
+    assert len(entries) == 50
     for entry in entries:
         for operator in entry.operators:
             assert registry.require(operator).operator == operator
