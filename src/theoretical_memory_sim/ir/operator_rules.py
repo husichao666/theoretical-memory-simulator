@@ -6,7 +6,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Iterable
 
-from .core import DType, GraphIR, OpSpec, OperatorKey, TensorSpec
+from .core import (
+    DType,
+    GraphIR,
+    OpSpec,
+    OperatorKey,
+    TensorSpec,
+)
 
 
 class SaveSource(str, Enum):
@@ -29,6 +35,54 @@ class SavedTensorSelector:
 
 class AuxiliaryShapeKind(str, Enum):
     REDUCE_INPUT = "reduce_input"
+    EXPRESSION = "expression"
+
+
+@dataclass(frozen=True)
+class ShapeDimensionReference:
+    """One dimension read from an operator input or output tensor."""
+
+    source: SaveSource
+    tensor_index: int
+    axis: int
+
+    def __post_init__(self) -> None:
+        if self.tensor_index < 0:
+            raise ValueError("shape tensor index must be non-negative")
+
+    def resolve(self, op: OpSpec, graph: GraphIR) -> int:
+        tensor_ids = op.inputs if self.source is SaveSource.INPUT else op.outputs
+        if self.tensor_index >= len(tensor_ids):
+            raise RuleResolutionError(
+                f"{op.id}: shape expression references missing "
+                f"{self.source.value}[{self.tensor_index}]"
+            )
+        tensor = graph.tensor(tensor_ids[self.tensor_index])
+        axis = self.axis if self.axis >= 0 else len(tensor.shape) + self.axis
+        if axis < 0 or axis >= len(tensor.shape):
+            raise RuleResolutionError(
+                f"{op.id}: shape expression axis {self.axis} is invalid for "
+                f"{self.source.value}[{self.tensor_index}] rank {len(tensor.shape)}"
+            )
+        return tensor.shape[axis]
+
+
+@dataclass(frozen=True)
+class ShapeDimension:
+    """A product of referenced dimensions and a positive integer constant."""
+
+    factors: tuple[ShapeDimensionReference, ...] = ()
+    constant: int = 1
+
+    def __post_init__(self) -> None:
+        if self.constant < 0:
+            raise ValueError("shape dimension constant must be non-negative")
+
+    def resolve(self, op: OpSpec, graph: GraphIR) -> int:
+        value = self.constant
+        for factor in self.factors:
+            value *= factor.resolve(op, graph)
+        return value
 
 
 @dataclass(frozen=True)
@@ -41,45 +95,57 @@ class AuxiliarySaveSpec:
     axes: tuple[int, ...]
     keepdims: bool
     dtype: DType
+    dimensions: tuple[ShapeDimension, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("auxiliary save name must be non-empty")
         if self.input_index < 0:
             raise ValueError("auxiliary input index must be non-negative")
+        if (
+            self.shape_kind is AuxiliaryShapeKind.EXPRESSION
+            and not self.dimensions
+        ):
+            raise ValueError("expression auxiliary must define dimensions")
 
     def materialize(self, op: OpSpec, graph: GraphIR) -> TensorSpec:
-        if self.input_index >= len(op.inputs):
-            raise RuleResolutionError(
-                f"{op.id}: auxiliary {self.name!r} references missing "
-                f"input[{self.input_index}]"
-            )
-        source = graph.tensor(op.inputs[self.input_index])
-        rank = len(source.shape)
-        normalized_axes = {
-            axis if axis >= 0 else rank + axis
-            for axis in self.axes
-        }
-        if any(axis < 0 or axis >= rank for axis in normalized_axes):
-            raise RuleResolutionError(
-                f"{op.id}: auxiliary {self.name!r} has invalid axes {self.axes} "
-                f"for rank {rank}"
-            )
-        if self.shape_kind is not AuxiliaryShapeKind.REDUCE_INPUT:
-            raise RuleResolutionError(
-                f"{op.id}: unsupported auxiliary shape rule {self.shape_kind}"
-            )
-        if self.keepdims:
+        if self.shape_kind is AuxiliaryShapeKind.EXPRESSION:
             shape = tuple(
-                1 if axis in normalized_axes else dim
-                for axis, dim in enumerate(source.shape)
+                dimension.resolve(op, graph)
+                for dimension in self.dimensions
             )
         else:
-            shape = tuple(
-                dim
-                for axis, dim in enumerate(source.shape)
-                if axis not in normalized_axes
-            )
+            if self.input_index >= len(op.inputs):
+                raise RuleResolutionError(
+                    f"{op.id}: auxiliary {self.name!r} references missing "
+                    f"input[{self.input_index}]"
+                )
+            source = graph.tensor(op.inputs[self.input_index])
+            rank = len(source.shape)
+            normalized_axes = {
+                axis if axis >= 0 else rank + axis
+                for axis in self.axes
+            }
+            if any(axis < 0 or axis >= rank for axis in normalized_axes):
+                raise RuleResolutionError(
+                    f"{op.id}: auxiliary {self.name!r} has invalid axes "
+                    f"{self.axes} for rank {rank}"
+                )
+            if self.shape_kind is not AuxiliaryShapeKind.REDUCE_INPUT:
+                raise RuleResolutionError(
+                    f"{op.id}: unsupported auxiliary shape rule {self.shape_kind}"
+                )
+            if self.keepdims:
+                shape = tuple(
+                    1 if axis in normalized_axes else dim
+                    for axis, dim in enumerate(source.shape)
+                )
+            else:
+                shape = tuple(
+                    dim
+                    for axis, dim in enumerate(source.shape)
+                    if axis not in normalized_axes
+                )
         return TensorSpec(
             id=f"{op.id}::saved::{self.name}",
             shape=shape,
@@ -87,29 +153,11 @@ class AuxiliarySaveSpec:
         )
 
 
-class EvidenceLevel(str, Enum):
-    RUNTIME_VERIFIED = "runtime_verified"
-    SOURCE_DERIVED = "source_derived"
-    THEORETICAL = "theoretical"
-    UNKNOWN = "unknown"
-
-
-@dataclass(frozen=True)
-class RuleEvidence:
-    level: EvidenceLevel
-    probe_name: str
-    framework_version: str
-    model_framework_version: str
-    source_locations: tuple[str, ...] = ()
-    note: str = ""
-
-
 @dataclass(frozen=True)
 class BackwardSaveRule:
     operator: OperatorKey
     saved_tensors: tuple[SavedTensorSelector, ...] = ()
     auxiliary_saves: tuple[AuxiliarySaveSpec, ...] = ()
-    evidence: RuleEvidence | None = None
 
     def resolve_tensor_ids(self, op: OpSpec) -> tuple[str, ...]:
         resolved: list[str] = []
@@ -133,7 +181,10 @@ class UnknownOperatorRule(KeyError):
 
 
 class OperatorRuleRegistry:
-    def __init__(self, rules: Iterable[BackwardSaveRule] = ()) -> None:
+    def __init__(
+        self,
+        rules: Iterable[BackwardSaveRule] = (),
+    ) -> None:
         self._rules: dict[OperatorKey, BackwardSaveRule] = {}
         for rule in rules:
             self.register(rule)

@@ -205,7 +205,7 @@
     <text x="1332" y="943" class="field">variant</text>
     <text x="1412" y="943" class="field-type">str</text>
     <text x="974" y="970" class="meaning">示例：</text>
-    <text x="1024" y="970" class="field-type">mindformers : SiLU : pynative</text>
+    <text x="1024" y="970" class="field-type">mindspore : mint.silu : pynative</text>
 
     <text x="800" y="1018" text-anchor="middle" font-size="15" font-weight="650" fill="#475569">
       实线表示“字段类型依赖”　·　虚线表示“通过 ID 引用”

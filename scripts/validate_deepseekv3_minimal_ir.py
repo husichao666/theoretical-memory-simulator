@@ -1,0 +1,940 @@
+#!/usr/bin/env python3
+"""Validate the minimal IR against a tiny real MindFormers DeepSeekV3 model.
+
+The model class and MLA/MoE implementation are real MindFormers code.  Only
+dimensions are reduced so a full forward/backward fits on one Ascend device.
+The script deliberately rejects distributed launch environments because the
+minimal IR does not yet model rank placement or communication.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import platform
+import sys
+from collections import Counter
+from dataclasses import asdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--device-id",
+        type=int,
+        required=True,
+        help="Physical Ascend device; it becomes logical device 0 in this process",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="Write the JSON validation report here",
+    )
+    parser.add_argument(
+        "--profile-dir",
+        type=Path,
+        help=(
+            "Optionally profile one forward pass and inventory real Ascend "
+            "primitive/kernel APIs"
+        ),
+    )
+    return parser.parse_args()
+
+
+def _reject_distributed_launch() -> None:
+    worker_num = int(os.environ.get("MS_WORKER_NUM", "1"))
+    rank_size = int(os.environ.get("RANK_SIZE", "1"))
+    if worker_num != 1 or rank_size != 1:
+        raise RuntimeError(
+            "this validator is single-card only: "
+            f"MS_WORKER_NUM={worker_num}, RANK_SIZE={rank_size}"
+        )
+
+
+def _tiny_deepseek_config(DeepseekV3Config: type) -> Any:
+    """Keep the real MLA + dense/MLP + MoE topology with tiny dimensions."""
+
+    return DeepseekV3Config(
+        vocab_size=256,
+        seq_length=16,
+        max_position_embeddings=64,
+        hidden_size=128,
+        intermediate_size=256,
+        moe_intermediate_size=256,
+        num_hidden_layers=2,
+        num_nextn_predict_layers=0,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        n_shared_experts=1,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        n_group=2,
+        topk_group=1,
+        first_k_dense_replace=1,
+        compute_dtype="float32",
+        params_dtype="float32",
+        layernorm_compute_dtype="float32",
+        softmax_compute_dtype="float32",
+        rotary_dtype="float32",
+        use_flash_attention=False,
+        multi_latent_attention=True,
+        mla_qkv_concat=True,
+        kv_lora_rank=32,
+        q_lora_rank=64,
+        qk_rope_head_dim=16,
+        v_head_dim=16,
+        qk_nope_head_dim=16,
+        qk_layernorm=True,
+        hidden_act="fusedswiglu",
+        add_bias_linear=False,
+        gated_linear_unit=True,
+        moe_grouped_gemm=True,
+        use_fused_ops_topkrouter=False,
+        moe_router_fusion=False,
+        moe_router_load_balancing_type="seq_aux_loss",
+        moe_aux_loss_coeff=0.001,
+        moe_router_enable_expert_bias=True,
+        moe_router_bias_update_rate=0.001,
+        norm_topk_prob=True,
+        moe_router_score_function="sigmoid",
+        topk_method="noaux_tc",
+        routed_scaling_factor=1.0,
+        use_cache=False,
+    )
+
+
+def _pointer(tensor: Any) -> int:
+    try:
+        return int(tensor.data_ptr())
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return 0
+
+
+def _memory_stats(ms: Any) -> dict[str, int]:
+    keys = (
+        "memory_allocated",
+        "memory_reserved",
+        "max_memory_allocated",
+        "max_memory_reserved",
+    )
+    result: dict[str, int] = {}
+    for key in keys:
+        function = getattr(ms.runtime, key)
+        try:
+            result[key] = int(function())
+        except (RuntimeError, TypeError, ValueError):
+            result[key] = -1
+    return result
+
+
+def _active_cell_stack(ms: Any) -> list[str]:
+    """Return the innermost-to-outermost Cell stack at a hook event."""
+
+    cells: list[str] = []
+    frame = sys._getframe(1)
+    while frame is not None:
+        cell = frame.f_locals.get("self")
+        if isinstance(cell, ms.nn.Cell):
+            cell_name = f"{type(cell).__module__}.{type(cell).__name__}"
+            if not cells or cells[-1] != cell_name:
+                cells.append(cell_name)
+        frame = frame.f_back
+    return cells
+
+
+def _flatten_tensors(ms: Any, value: Any) -> list[Any]:
+    if isinstance(value, ms.Tensor):
+        return [value]
+    if isinstance(value, (tuple, list)):
+        tensors: list[Any] = []
+        for item in value:
+            tensors.extend(_flatten_tensors(ms, item))
+        return tensors
+    if isinstance(value, dict):
+        tensors = []
+        for item in value.values():
+            tensors.extend(_flatten_tensors(ms, item))
+        return tensors
+    return []
+
+
+def _run_model_forward_backward(
+    ms: Any,
+    np: Any,
+    model: Any,
+) -> dict[str, Any]:
+    """Run one real training forward/backward and summarize saved tensors."""
+
+    batch_size = 1
+    sequence_length = 16
+    input_ids = ms.Tensor(
+        np.arange(sequence_length, dtype=np.int32).reshape(batch_size, -1) % 256
+    )
+    labels = ms.Tensor(
+        (np.arange(sequence_length, dtype=np.int32).reshape(batch_size, -1) + 1)
+        % 256
+    )
+    loss_mask = ms.Tensor(np.ones((batch_size, sequence_length), dtype=np.float32))
+    position_ids = ms.Tensor(
+        np.arange(sequence_length, dtype=np.int32).reshape(batch_size, -1)
+    )
+
+    weights = tuple(model.trainable_params())
+    weight_pointers = {
+        _pointer(parameter): parameter.name
+        for parameter in weights
+        if _pointer(parameter)
+    }
+    packed: list[dict[str, Any]] = []
+    unpack_order: list[int] = []
+    cell_call_stack: list[int] = []
+    cell_calls: list[dict[str, Any]] = []
+    original_cell_call = ms.nn.Cell.__call__
+
+    def traced_cell_call(cell: Any, *args: Any, **kwargs: Any) -> Any:
+        explicit_inputs = _flatten_tensors(ms, args)
+        explicit_inputs.extend(_flatten_tensors(ms, kwargs))
+        direct_parameters = list(cell.get_parameters(expand=False))
+        operands = explicit_inputs + direct_parameters
+        call_id = len(cell_calls)
+        cell_calls.append(
+            {
+                "cell": f"{type(cell).__module__}.{type(cell).__name__}",
+                "operand_pointers": [_pointer(tensor) for tensor in operands],
+                "operand_numel": [int(tensor.size) for tensor in operands],
+                "operand_meta": [
+                    {
+                        "shape": [int(dim) for dim in tensor.shape],
+                        "dtype": str(tensor.dtype),
+                    }
+                    for tensor in operands
+                ],
+                "output_pointers": [],
+                "output_numel": [],
+                "output_meta": [],
+                "saved_indexes": [],
+            }
+        )
+        cell_call_stack.append(call_id)
+        try:
+            output = original_cell_call(cell, *args, **kwargs)
+            cell_calls[call_id]["output_pointers"] = [
+                _pointer(tensor)
+                for tensor in _flatten_tensors(ms, output)
+            ]
+            cell_calls[call_id]["output_numel"] = [
+                int(tensor.size)
+                for tensor in _flatten_tensors(ms, output)
+            ]
+            cell_calls[call_id]["output_meta"] = [
+                {
+                    "shape": [int(dim) for dim in tensor.shape],
+                    "dtype": str(tensor.dtype),
+                }
+                for tensor in _flatten_tensors(ms, output)
+            ]
+            return output
+        finally:
+            popped = cell_call_stack.pop()
+            if popped != call_id:
+                raise RuntimeError("MindSpore Cell call stack became unbalanced")
+
+    def pack_hook(tensor: Any) -> tuple[Any, Any, int]:
+        index = len(packed)
+        pointer = _pointer(tensor)
+        parameter_name = weight_pointers.get(pointer)
+        cell_call_id = cell_call_stack[-1] if cell_call_stack else None
+        if cell_call_id is not None:
+            cell_calls[cell_call_id]["saved_indexes"].append(index)
+        packed.append(
+            {
+                "shape": [int(dim) for dim in tensor.shape],
+                "dtype": str(tensor.dtype),
+                "numel": int(tensor.size),
+                "nbytes": int(tensor.nbytes),
+                "kind": "parameter" if parameter_name else "activation_or_auxiliary",
+                "parameter_name": parameter_name,
+                "cell_stack": _active_cell_stack(ms),
+                "cell_call_id": cell_call_id,
+                "_pointer": pointer,
+            }
+        )
+        return tensor.asnumpy(), tensor.dtype, index
+
+    def unpack_hook(payload: tuple[Any, Any, int]) -> Any:
+        array, dtype, index = payload
+        unpack_order.append(index)
+        return ms.Tensor(array, dtype=dtype)
+
+    def forward(
+        tokens: Any,
+        targets: Any,
+        mask: Any,
+        positions: Any,
+    ) -> Any:
+        with ms.saved_tensors_hooks(pack_hook, unpack_hook):
+            output = model(
+                input_ids=tokens,
+                labels=targets,
+                loss_mask=mask,
+                position_ids=positions,
+            )
+            return output[0] if isinstance(output, tuple) else output
+
+    ms.runtime.reset_peak_memory_stats()
+    before = _memory_stats(ms)
+    grad_function = ms.value_and_grad(
+        forward,
+        grad_position=None,
+        weights=weights,
+    )
+    ms.nn.Cell.__call__ = traced_cell_call
+    try:
+        loss, gradients = grad_function(input_ids, labels, loss_mask, position_ids)
+    finally:
+        ms.nn.Cell.__call__ = original_cell_call
+    ms.runtime.synchronize()
+    after = _memory_stats(ms)
+
+    gradient_arrays = [
+        gradient.asnumpy()
+        for gradient in gradients
+        if gradient is not None
+    ]
+    finite_gradients = all(bool(np.isfinite(array).all()) for array in gradient_arrays)
+    nonzero_gradients = sum(bool(np.count_nonzero(array)) for array in gradient_arrays)
+
+    shape_histogram = Counter(
+        (
+            record["kind"],
+            record["dtype"],
+            tuple(record["shape"]),
+        )
+        for record in packed
+    )
+    most_common_shapes = [
+        {
+            "kind": kind,
+            "dtype": dtype,
+            "shape": list(shape),
+            "count": count,
+        }
+        for (kind, dtype, shape), count in shape_histogram.most_common(20)
+    ]
+    kind_counts = Counter(record["kind"] for record in packed)
+    kind_bytes = Counter()
+    for record in packed:
+        kind_bytes[record["kind"]] += record["nbytes"]
+    consumed_indexes = set(unpack_order)
+    unconsumed = [
+        record
+        for index, record in enumerate(packed)
+        if index not in consumed_indexes
+    ]
+    unconsumed_kind_counts = Counter(record["kind"] for record in unconsumed)
+    unconsumed_kind_bytes = Counter()
+    for record in unconsumed:
+        unconsumed_kind_bytes[record["kind"]] += record["nbytes"]
+    unconsumed_shape_histogram = Counter(
+        (
+            record["kind"],
+            record["dtype"],
+            tuple(record["shape"]),
+        )
+        for record in unconsumed
+    )
+    owner_histogram = Counter(
+        record["cell_stack"][0] if record["cell_stack"] else "<no-cell>"
+        for record in packed
+    )
+    owner_bytes = Counter()
+    for record in packed:
+        owner = record["cell_stack"][0] if record["cell_stack"] else "<no-cell>"
+        owner_bytes[owner] += record["nbytes"]
+    invocation_patterns: Counter[tuple[Any, ...]] = Counter()
+    for call in cell_calls:
+        if not call["saved_indexes"]:
+            continue
+        operand_pointers = call["operand_pointers"]
+        operand_numel = call["operand_numel"]
+        output_pointers = call["output_pointers"]
+        output_numel = call["output_numel"]
+        auxiliary_index = 0
+        saved_pattern: list[tuple[str, str, tuple[int, ...], bool]] = []
+        for saved_index in call["saved_indexes"]:
+            saved_record = packed[saved_index]
+            pointer = saved_record["_pointer"]
+            operand_matches = [
+                index
+                for index, operand_pointer in enumerate(operand_pointers)
+                if pointer == operand_pointer
+                and saved_record["numel"] == operand_numel[index]
+            ]
+            output_matches = [
+                index
+                for index, output_pointer in enumerate(output_pointers)
+                if pointer == output_pointer
+                and saved_record["numel"] == output_numel[index]
+            ]
+            if operand_matches:
+                selector = f"input[{operand_matches[0]}]"
+            elif output_matches:
+                selector = f"output[{output_matches[0]}]"
+            else:
+                selector = f"auxiliary[{auxiliary_index}]"
+                auxiliary_index += 1
+            saved_pattern.append(
+                (
+                    selector,
+                    saved_record["dtype"],
+                    tuple(saved_record["shape"]),
+                    saved_index in consumed_indexes,
+                )
+            )
+        invocation_patterns[
+            (
+                call["cell"],
+                tuple(
+                    (meta["dtype"], tuple(meta["shape"]))
+                    for meta in call["operand_meta"]
+                ),
+                tuple(
+                    (meta["dtype"], tuple(meta["shape"]))
+                    for meta in call["output_meta"]
+                ),
+                tuple(saved_pattern),
+            )
+        ] += 1
+    for record in packed:
+        record.pop("_pointer")
+
+    return {
+        "loss": float(loss.asnumpy()),
+        "gradient_tensors": len(gradient_arrays),
+        "finite_gradients": finite_gradients,
+        "nonzero_gradient_tensors": nonzero_gradients,
+        "saved_tensor_count": len(packed),
+        "saved_tensor_logical_bytes": sum(record["nbytes"] for record in packed),
+        "saved_tensor_count_by_kind": dict(kind_counts),
+        "saved_tensor_bytes_by_kind": dict(kind_bytes),
+        "saved_tensor_shapes_top20": most_common_shapes,
+        "saved_tensor_cell_owners": [
+            {
+                "owner": owner,
+                "count": count,
+                "logical_bytes": owner_bytes[owner],
+            }
+            for owner, count in owner_histogram.most_common()
+        ],
+        "saved_tensor_cell_owner_patterns": [
+            {
+                "owner": owner,
+                "inputs": [
+                    {"dtype": dtype, "shape": list(shape)}
+                    for dtype, shape in inputs
+                ],
+                "outputs": [
+                    {"dtype": dtype, "shape": list(shape)}
+                    for dtype, shape in outputs
+                ],
+                "saved_tensors": [
+                    {
+                        "selector": selector,
+                        "dtype": dtype,
+                        "shape": list(shape),
+                        "consumed": consumed,
+                    }
+                    for selector, dtype, shape, consumed in saved_pattern
+                ],
+                "invocations": invocations,
+            }
+            for (owner, inputs, outputs, saved_pattern), invocations in sorted(
+                invocation_patterns.items(),
+                key=lambda item: (
+                    item[0][0],
+                    item[0][1],
+                    item[0][2],
+                    item[0][3],
+                ),
+            )
+        ],
+        "unpacked_tensor_count": len(unpack_order),
+        "fully_consumed": sorted(unpack_order) == list(range(len(packed))),
+        "unconsumed_saved_tensor_count": len(unconsumed),
+        "unconsumed_saved_tensor_count_by_kind": dict(unconsumed_kind_counts),
+        "unconsumed_saved_tensor_bytes_by_kind": dict(unconsumed_kind_bytes),
+        "unconsumed_saved_tensor_shapes": [
+            {
+                "kind": kind,
+                "dtype": dtype,
+                "shape": list(shape),
+                "count": count,
+            }
+            for (kind, dtype, shape), count in unconsumed_shape_histogram.most_common()
+        ],
+        "memory_before": before,
+        "memory_after": after,
+    }
+
+
+def _profile_forward_operators(
+    ms: Any,
+    np: Any,
+    model: Any,
+    output_dir: Path,
+) -> dict[str, Any]:
+    """Profile one real forward and inventory launched Ascend operator APIs."""
+
+    input_ids = ms.Tensor(
+        np.arange(16, dtype=np.int32).reshape(1, -1) % 256
+    )
+    labels = ms.Tensor(
+        (np.arange(16, dtype=np.int32).reshape(1, -1) + 1) % 256
+    )
+    loss_mask = ms.Tensor(np.ones((1, 16), dtype=np.float32))
+    position_ids = ms.Tensor(np.arange(16, dtype=np.int32).reshape(1, -1))
+
+    profiler = ms.Profiler(
+        output_path=str(output_dir),
+        start_profile=False,
+    )
+    profiler.start()
+    output = model(
+        input_ids=input_ids,
+        labels=labels,
+        loss_mask=loss_mask,
+        position_ids=position_ids,
+    )
+    loss = output[0] if isinstance(output, tuple) else output
+    loss.asnumpy()
+    ms.runtime.synchronize()
+    profiler.stop()
+    profiler.analyse()
+
+    summaries = sorted(output_dir.rglob("kernel_details.csv"))
+    if not summaries:
+        raise RuntimeError(
+            f"profiler did not produce kernel_details.csv under {output_dir}"
+        )
+    summary = summaries[-1]
+    runtime_api_counts: Counter[str] = Counter()
+    kernel_name_counts: Counter[str] = Counter()
+    with summary.open(newline="", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            kernel_name = row["Name"].rsplit("/", 1)[-1]
+            runtime_api = kernel_name.split("_", 1)[0]
+            runtime_api_counts[runtime_api] += 1
+            kernel_name_counts[kernel_name] += 1
+
+    from theoretical_memory_sim.frameworks.deepseekv3_runtime import (
+        DEEPSEEKV3_FORWARD_FRONTEND_CATALOG,
+        DEEPSEEKV3_FORWARD_RUN_OP_CATALOG,
+        DEEPSEEKV3_FORWARD_RUNTIME_CATALOG,
+        check_frontend_task_coverage,
+        check_run_op_coverage,
+        check_runtime_api_coverage,
+    )
+
+    coverage = check_runtime_api_coverage(runtime_api_counts)
+    trace_view = summary.parent / "trace_view.json"
+    if not trace_view.is_file():
+        raise RuntimeError(f"profiler did not produce {trace_view}")
+    frontend_prefix = "PynativeFramework::PyNativeFrontendTask::"
+    frontend_task_counts: Counter[str] = Counter()
+    run_op_prefix = "PynativeFramework::RunOp::"
+    run_op_counts: Counter[str] = Counter()
+    for event in json.loads(trace_view.read_text(encoding="utf-8")):
+        name = event.get("name", "")
+        if name.startswith(frontend_prefix):
+            frontend_task_counts[name[len(frontend_prefix):]] += 1
+        if name.startswith(run_op_prefix):
+            run_op_counts[name[len(run_op_prefix):]] += 1
+    frontend_coverage = check_frontend_task_coverage(frontend_task_counts)
+    run_op_coverage = check_run_op_coverage(run_op_counts)
+
+    def catalog_item(entry: Any) -> dict[str, Any]:
+        return {
+            "name": entry.name,
+            "disposition": entry.disposition.value,
+            "operators": [str(operator) for operator in entry.operators],
+            "note": entry.note,
+        }
+
+    return {
+        "scope": "forward-only",
+        "source": str(summary),
+        "runtime_api_count": len(runtime_api_counts),
+        "kernel_variant_count": len(kernel_name_counts),
+        "kernel_launch_count": sum(kernel_name_counts.values()),
+        "runtime_apis": [
+            {"name": name, "kernel_launches": count}
+            for name, count in runtime_api_counts.most_common()
+        ],
+        "catalog_coverage": coverage,
+        "catalog": [
+            catalog_item(entry)
+            for entry in DEEPSEEKV3_FORWARD_RUNTIME_CATALOG
+        ],
+        "frontend_task_count": len(frontend_task_counts),
+        "frontend_task_launch_count": sum(frontend_task_counts.values()),
+        "frontend_tasks": [
+            {"name": name, "calls": count}
+            for name, count in frontend_task_counts.most_common()
+        ],
+        "frontend_catalog_coverage": frontend_coverage,
+        "frontend_catalog": [
+            catalog_item(entry)
+            for entry in DEEPSEEKV3_FORWARD_FRONTEND_CATALOG
+        ],
+        "run_op_count": len(run_op_counts),
+        "run_op_call_count": sum(run_op_counts.values()),
+        "run_ops": [
+            {"name": name, "calls": count}
+            for name, count in run_op_counts.most_common()
+        ],
+        "run_op_catalog_coverage": run_op_coverage,
+        "run_op_catalog": [
+            catalog_item(entry)
+            for entry in DEEPSEEKV3_FORWARD_RUN_OP_CATALOG
+        ],
+        "kernel_variants": [
+            {"name": name, "kernel_launches": count}
+            for name, count in kernel_name_counts.most_common()
+        ],
+    }
+
+
+def _rerun_independent_save_probes() -> dict[str, Any]:
+    """Re-run independent primitive/function saved-tensor probes."""
+
+    from theoretical_memory_sim.capture.operator_probe import (
+        build_mindspore_operator_probe_cases,
+        probe_saved_tensors,
+    )
+    from theoretical_memory_sim.frameworks.mindformers import (
+        mindspore_pynative_operator_rules,
+    )
+
+    rules = mindspore_pynative_operator_rules()
+    rule_by_probe = {
+        f"{rule.operator.framework}.{rule.operator.name}": rule
+        for rule in rules
+    }
+    results = []
+    all_match = True
+    for case in build_mindspore_operator_probe_cases():
+        observed = probe_saved_tensors(case)
+        rule = rule_by_probe[case.name]
+        expected_selectors = [
+            selector.label()
+            for selector in rule.saved_tensors
+        ]
+        expected_selectors.extend(
+            f"auxiliary[{index}]"
+            for index, _ in enumerate(rule.auxiliary_saves)
+        )
+        actual_selectors = [
+            tensor["selector"]
+            for tensor in observed["saved_tensors"]
+        ]
+        matches = (
+            actual_selectors == expected_selectors
+            and observed["fully_consumed"]
+            and observed["backward_completed"]
+        )
+        all_match = all_match and matches
+        results.append(
+            {
+                "name": case.name,
+                "expected_selectors": expected_selectors,
+                "actual_selectors": actual_selectors,
+                "matches": matches,
+                "saved_tensors": observed["saved_tensors"],
+            }
+        )
+    return {
+        "primitive_rule_count": len(rules),
+        "probed_rule_count": len(results),
+        "unprobed_rule_count": len(rules) - len(results),
+        "all_match": all_match,
+        "operators": results,
+    }
+
+
+def _simulate_deepseek_mlp_ir() -> dict[str, Any]:
+    """Exercise liveness on a DeepSeek-style RMSNorm/MLP/residual subgraph."""
+
+    from theoretical_memory_sim.frameworks.mindformers import (
+        MINT_ADD,
+        MINT_MATMUL,
+        OPS_RMS_NORM,
+        OPS_SWIGLU,
+        build_mindspore_operator_registry,
+    )
+    from theoretical_memory_sim.ir import (
+        DType,
+        GraphIR,
+        OpSpec,
+        TensorRole,
+        TensorSpec,
+        simulate_forward_liveness,
+    )
+
+    batch = 1
+    sequence = 16
+    hidden = 128
+    ffn = 256
+
+    def tensor(
+        tensor_id: str,
+        shape: tuple[int, ...],
+        role: TensorRole = TensorRole.ACTIVATION,
+    ) -> TensorSpec:
+        return TensorSpec(tensor_id, shape, DType.FLOAT32, role)
+
+    graph = GraphIR(
+        name="deepseek-v3-mlp-block",
+        tensors=(
+            tensor("x", (batch, sequence, hidden), TensorRole.INPUT),
+            tensor("norm_weight", (hidden,), TensorRole.PARAMETER),
+            tensor("gate_weight", (hidden, ffn * 2), TensorRole.PARAMETER),
+            tensor("down_weight", (ffn, hidden), TensorRole.PARAMETER),
+            tensor("normed", (batch, sequence, hidden)),
+            tensor("gate_up", (batch, sequence, ffn * 2)),
+            tensor("activated", (batch, sequence, ffn)),
+            tensor("projected", (batch, sequence, hidden)),
+            tensor("y", (batch, sequence, hidden), TensorRole.OUTPUT),
+        ),
+        ops=(
+            OpSpec(
+                "rmsnorm",
+                OPS_RMS_NORM,
+                ("x", "norm_weight"),
+                ("normed",),
+            ),
+            OpSpec(
+                "gate-up",
+                MINT_MATMUL,
+                ("normed", "gate_weight"),
+                ("gate_up",),
+            ),
+            OpSpec(
+                "swiglu",
+                OPS_SWIGLU,
+                ("gate_up",),
+                ("activated",),
+            ),
+            OpSpec(
+                "down",
+                MINT_MATMUL,
+                ("activated", "down_weight"),
+                ("projected",),
+            ),
+            OpSpec(
+                "residual",
+                MINT_ADD,
+                ("x", "projected"),
+                ("y",),
+            ),
+        ),
+        inputs=("x", "norm_weight", "gate_weight", "down_weight"),
+        outputs=("y",),
+    )
+    result = simulate_forward_liveness(
+        graph,
+        build_mindspore_operator_registry(),
+    )
+    return {
+        "graph_name": graph.name,
+        "tensor_count": len(graph.tensors),
+        "op_count": len(graph.ops),
+        "peak_activation_bytes": result.peak_activation_bytes,
+        "peak_op_id": result.peak_op_id,
+        "snapshots": [asdict(snapshot) for snapshot in result.snapshots],
+    }
+
+
+def main() -> int:
+    args = _parse_args()
+    _reject_distributed_launch()
+    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = str(args.device_id)
+    sys.path.insert(0, str(SRC))
+
+    import numpy as np
+    import mindspore as ms
+    import mindformers
+    from mindformers import init_context
+    from mindformers.models.deepseek3 import (
+        DeepseekV3Config,
+        DeepseekV3ForCausalLM,
+    )
+
+    init_context(
+        use_parallel=False,
+        context_config={
+            "mode": "PYNATIVE_MODE",
+            "device_target": "Ascend",
+            "device_id": 0,
+            "max_device_memory": "16GB",
+        },
+    )
+    ms.set_deterministic(True)
+    ms.set_seed(42)
+    np.random.seed(42)
+
+    config = _tiny_deepseek_config(DeepseekV3Config)
+    converted = config.convert_to_transformer_config(is_mla_model=True)
+    model = DeepseekV3ForCausalLM(config)
+    model.set_train(True)
+    model.init_states()
+    parameters = tuple(model.trainable_params())
+    nonzero_parameter_tensors = sum(
+        bool(np.count_nonzero(parameter.asnumpy()))
+        for parameter in parameters
+    )
+    forward_operator_profile = (
+        _profile_forward_operators(ms, np, model, args.profile_dir)
+        if args.profile_dir is not None
+        else None
+    )
+
+    report = {
+        "schema_version": "1.0",
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "environment": {
+            "python": platform.python_version(),
+            "mindspore": ms.__version__,
+            "mindformers": getattr(mindformers, "__version__", "unknown"),
+            "device_target": "Ascend",
+            "physical_device_id": args.device_id,
+            "logical_device_id": 0,
+            "distributed": False,
+        },
+        "support_boundary": {
+            "single_local_graph": True,
+            "rank_placement": False,
+            "data_parallel": False,
+            "tensor_parallel": False,
+            "pipeline_parallel": False,
+            "expert_parallel": False,
+            "context_parallel": False,
+            "communication_liveness": False,
+            "automatic_model_to_graph_ir": False,
+            "forward_runtime_operator_inventory": (
+                forward_operator_profile is not None
+            ),
+            "profiled_forward_runtime_api_catalog_size": 42,
+            "profiled_forward_frontend_task_catalog_size": 47,
+            "profiled_forward_run_op_catalog_size": 51,
+            "complete_profiled_forward_operator_coverage": True,
+            "complete_primitive_save_rule_coverage": True,
+        },
+        "model": {
+            "requested_class": "DeepseekV3ForCausalLM",
+            "actual_class": type(model).__name__,
+            "layers": len(model.model.decoder.layers),
+            "layer_types": [
+                {
+                    "index": index,
+                    "attention": type(layer.self_attention).__name__,
+                    "mlp": type(layer.mlp).__name__,
+                }
+                for index, layer in enumerate(model.model.decoder.layers)
+            ],
+            "trainable_tensor_count": len(parameters),
+            "trainable_numel": sum(int(parameter.size) for parameter in parameters),
+            "trainable_bytes": sum(int(parameter.nbytes) for parameter in parameters),
+            "nonzero_parameter_tensors": nonzero_parameter_tensors,
+            "config": {
+                "batch_size": 1,
+                "seq_length": converted.seq_length,
+                "vocab_size": converted.vocab_size,
+                "hidden_size": converted.hidden_size,
+                "num_layers": converted.num_layers,
+                "num_attention_heads": converted.num_attention_heads,
+                "multi_latent_attention": converted.multi_latent_attention,
+                "q_lora_rank": converted.q_lora_rank,
+                "kv_lora_rank": converted.kv_lora_rank,
+                "num_moe_experts": converted.num_moe_experts,
+                "shared_expert_num": converted.shared_expert_num,
+                "moe_router_topk": converted.moe_router_topk,
+                "moe_grouped_gemm": converted.moe_grouped_gemm,
+                "data_parallel_size": converted.data_parallel_size,
+                "tensor_model_parallel_size": converted.tensor_model_parallel_size,
+                "pipeline_model_parallel_size": converted.pipeline_model_parallel_size,
+                "expert_model_parallel_size": converted.expert_model_parallel_size,
+                "context_parallel_size": converted.context_parallel_size,
+            },
+        },
+        "full_model_forward_backward": _run_model_forward_backward(ms, np, model),
+        "forward_operator_profile": forward_operator_profile,
+        "independent_save_probes": _rerun_independent_save_probes(),
+        "representative_ir_liveness": _simulate_deepseek_mlp_ir(),
+    }
+    model_result = report["full_model_forward_backward"]
+    probe_result = report["independent_save_probes"]
+    ir_result = report["representative_ir_liveness"]
+    parallel_sizes = (
+        converted.data_parallel_size,
+        converted.tensor_model_parallel_size,
+        converted.pipeline_model_parallel_size,
+        converted.expert_model_parallel_size,
+        converted.context_parallel_size,
+    )
+    checks = {
+        "real_deepseek_class": type(model).__name__ == "PyNativeDeepseekV3ForCausalLM",
+        "dense_and_moe_layers_present": [
+            type(layer.mlp).__name__
+            for layer in model.model.decoder.layers
+        ] == ["MLP", "MoELayer"],
+        "parameters_initialized": nonzero_parameter_tensors > 0,
+        "all_parameter_gradients_returned": (
+            model_result["gradient_tensors"] == len(parameters)
+        ),
+        "gradients_finite": model_result["finite_gradients"],
+        "nonzero_gradients_present": model_result["nonzero_gradient_tensors"] > 0,
+        "independent_save_probes_match": probe_result["all_match"],
+        "representative_ir_completed": (
+            len(ir_result["snapshots"]) == ir_result["op_count"]
+            and ir_result["peak_activation_bytes"] > 0
+        ),
+        "all_parallel_degrees_one": all(size == 1 for size in parallel_sizes),
+    }
+    if forward_operator_profile is not None:
+        checks["forward_operator_profile_nonempty"] = (
+            forward_operator_profile["runtime_api_count"] > 0
+            and forward_operator_profile["kernel_launch_count"] > 0
+        )
+        checks["forward_runtime_api_catalog_complete"] = (
+            forward_operator_profile["catalog_coverage"]["complete"]
+        )
+        checks["forward_frontend_task_catalog_complete"] = (
+            forward_operator_profile["frontend_catalog_coverage"]["complete"]
+        )
+        checks["forward_run_op_catalog_complete"] = (
+            forward_operator_profile["run_op_catalog_coverage"]["complete"]
+        )
+    checks["all_passed"] = all(checks.values())
+    report["checks"] = checks
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"wrote DeepSeekV3 validation report to {args.output}")
+    return 0 if checks["all_passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

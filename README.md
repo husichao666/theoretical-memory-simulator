@@ -47,7 +47,8 @@ DMA 性能；它回答的是：
 8. [实施路线](docs/08-implementation-roadmap.md)
 9. [最小 IR 与 MindFormers 算子规则](docs/10-minimal-ir-and-operator-rules.md)
 10. [最小 IR：架构与代码走读](docs/11-minimal-ir-architecture-and-code-walkthrough.md)
-11. [接口骨架](src/theoretical_memory_sim/contracts.py)
+11. [MindFormers DeepSeekV3 单卡验证](docs/12-deepseekv3-single-card-validation.md)
+12. [接口骨架](src/theoretical_memory_sim/contracts.py)
 
 ## 最小主链
 
@@ -85,7 +86,9 @@ GraphIR
 - 框架无关的 `TensorSpec + OpSpec + GraphIR`；
 - Graph 引用、single-producer 和拓扑顺序校验；
 - 框架无关的反向保存规则模型与严格注册表；
-- 基于真实 MindSpore `saved_tensors_hooks` 证据的首批 MindFormers 规则；
+- 51 条 MindSpore primitive/function 保存规则：45 条反向实测，6 条 source/不可微规则经源码确认；
+- DeepSeekV3 forward profiler 的 42 类 runtime API、47 类 frontend task、51 类 RunOp 均已完整闭包；
+- Cell 仅用于调用栈归属诊断，不进入规则库和内存计算；
 - forward activation liveness 扫描和峰值统计。
 
 运行测试：
@@ -94,12 +97,21 @@ GraphIR
 python -m pytest -q
 ```
 
-在具备 MindSpore 2.10、MindFormers 1.9 和 Ascend 的环境中，可重新采集算子规则证据：
+在具备 MindSpore 2.10、MindFormers 1.9 和 Ascend 的环境中，可重新运行算子探针：
 
 ```bash
 python scripts/probe_mindformers_operators.py \
   --device-id 4 \
   --output operator-probe.json
+```
+
+也可以用一张 Ascend 卡运行缩小尺寸但保留真实 MLA、dense MLP 和 MoE 的
+MindFormers DeepSeekV3 前反向验证：
+
+```bash
+python scripts/validate_deepseekv3_minimal_ir.py \
+  --device-id 7 \
+  --output /tmp/deepseekv3-minimal-ir-report.json
 ```
 
 完整 backward 生命周期、Tensor/Storage 分离、并行与重计算策略仍属于后续实现。

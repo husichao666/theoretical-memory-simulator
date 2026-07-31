@@ -14,11 +14,11 @@ from .operator_rules import (
     AuxiliarySaveSpec,
     AuxiliaryShapeKind,
     BackwardSaveRule,
-    EvidenceLevel,
     OperatorRuleRegistry,
-    RuleEvidence,
     SavedTensorSelector,
     SaveSource,
+    ShapeDimension,
+    ShapeDimensionReference,
 )
 
 __all__ = [
@@ -26,7 +26,6 @@ __all__ = [
     "AuxiliaryShapeKind",
     "BackwardSaveRule",
     "DType",
-    "EvidenceLevel",
     "ForwardLiveness",
     "ForwardSnapshot",
     "GraphIR",
@@ -34,9 +33,10 @@ __all__ = [
     "OperatorKey",
     "OperatorRuleRegistry",
     "OpSpec",
-    "RuleEvidence",
     "SavedTensorSelector",
     "SaveSource",
+    "ShapeDimension",
+    "ShapeDimensionReference",
     "TensorRole",
     "TensorSpec",
     "simulate_forward_liveness",

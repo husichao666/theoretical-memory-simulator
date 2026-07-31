@@ -118,7 +118,7 @@ src/theoretical_memory_sim/
 
 tests/
 ├── fixtures/
-│   └── mindformers_operator_probe_ms2_10.json
+│   └── mindspore_deepseekv3_operator_probe_ms2_10.json
 ├── test_mindformers_operator_rules.py
 └── test_minimal_ir.py
 ```
@@ -127,7 +127,7 @@ tests/
 
 - `ir/` 不导入 MindSpore 或 MindFormers，因此 IR 本身是框架无关的；
 - 框架适配层只负责提供 `BackwardSaveRule`；
-- 探针不是模拟器运行时的必需依赖，它负责生成和更新证据；
+- 探针不是模拟器运行时的必需依赖，只负责校验规则；
 - liveness 只消费 `GraphIR + OperatorRuleRegistry`，不关心规则是手写、探测还是从其他框架导入的。
 
 ---
@@ -151,7 +151,7 @@ graph = GraphIR(
     ops=(
         OpSpec("add-0", MINT_ADD, ("x", "bias"), ("t1",)),
         OpSpec("add-1", MINT_ADD, ("t1", "residual"), ("t2",)),
-        OpSpec("silu-0", MF_SILU, ("t2",), ("y",)),
+        OpSpec("silu-0", MINT_SILU, ("t2",), ("y",)),
     ),
     inputs=("x", "bias", "residual"),
     outputs=("y",),
@@ -226,7 +226,7 @@ class OperatorKey:
 
 ```python
 OperatorKey("mindspore", "mint.add", "pynative")
-OperatorKey("mindformers", "SiLU", "pynative")
+OperatorKey("mindspore", "mint.nn.functional.silu", "pynative")
 ```
 
 保留 `framework` 是为了以后同时注册 PyTorch、MindSpore 等框架中同名但行为不同的算子。
@@ -322,7 +322,8 @@ for op in graph.ops:
 
 ### 5.1 为什么需要规则库
 
-只看前向图，我们知道 `SiLU` 读取 `t2`、产生 `y`，却不知道反向实现需要 `t2` 还是 `y`。
+只看前向图，我们知道 `mint.nn.functional.silu` 读取 `t2`、产生 `y`，却不知道反向实现需要
+`t2` 还是 `y`。
 
 因此每种算子需要一条规则：
 
@@ -345,7 +346,7 @@ selector 存的是位置而不是具体 Tensor ID，因为规则是算子级别�
 `BackwardSaveRule.resolve_tensor_ids(op)` 才会把它解析成当前 Op 的实际 Tensor ID：
 
 ```text
-SiLU 规则中的 input[0]
+mint.nn.functional.silu 规则中的 input[0]
     + silu-0.inputs == ("t2",)
     → 实际保存 "t2"
 ```
@@ -376,28 +377,7 @@ size  = 2 × 1 × 4 = 8 bytes
 
 它不必成为 GraphIR 的正常输出，但必须计入 forward 结束后仍然驻留的 activation 内存。
 
-### 5.4 `RuleEvidence`：规则要能追溯
-
-```python
-@dataclass(frozen=True)
-class RuleEvidence:
-    level: EvidenceLevel
-    probe_name: str
-    framework_version: str
-    model_framework_version: str
-    source_locations: tuple[str, ...]
-    note: str
-```
-
-一条“SiLU 保存输入”的规则不能只来自经验。当前证据记录：
-
-- 是否经过真实运行验证；
-- 使用的 MindSpore 和 MindFormers 版本；
-- 对应的探针名称；
-- MindFormers 中使用该算子的源码位置；
-- 不能直接编码进 selector 的补充说明。
-
-### 5.5 `OperatorRuleRegistry`：严格查询
+### 5.4 `OperatorRuleRegistry`：严格查询
 
 ```python
 rule = registry.require(op.operator)
@@ -416,10 +396,10 @@ rule = registry.require(op.operator)
 
 这个模块做两件事：
 
-1. 定义 MindSpore primitive 和 MindFormers composite Cell 的 `OperatorKey`；
+1. 定义 MindSpore primitive/function 的 `OperatorKey`；
 2. 把真实探测结果写成框架无关的 `BackwardSaveRule`。
 
-当前规则如下：
+当前共有 51 条规则。下面是最初子图中最常用的一组：
 
 | 算子 | 反向保存 |
 |---|---|
@@ -430,25 +410,25 @@ rule = registry.require(op.operator)
 | `mint.transpose` | 无 |
 | `ops.cast` | 无 |
 | `mint.softmax` | `output[0]` |
-| MindFormers `SiLU` | `input[0]` |
-| MindFormers `FusedSwiGlu` | `input[0]` |
-| MindFormers `FusedRMSNorm` | 两个输入和内部 FP32 `rstd` |
-| MindFormers `Linear` | activation、weight；不保存 bias |
+| `mint.nn.functional.silu` | `input[0]` |
+| `ops.rms_norm` | 两个输入和内部 FP32 `rstd` |
+| `ops.swiglu` | `input[0]` |
+
+Cell 规则已从核心库移除。`FusedRMSNorm`、`FusedSwiGlu` 分别下沉为
+`ops.rms_norm`、`ops.swiglu` primitive。完整 51 条规则、42 类 runtime API、47 类
+frontend task、51 类 RunOp 的映射和 mutation 边界见
+[MindFormers DeepSeekV3 单卡验证](12-deepseekv3-single-card-validation.md)。
 
 例如：
 
 ```python
 BackwardSaveRule(
-    MF_SILU,
+    OPS_SWIGLU,
     saved_tensors=(input_0,),
-    evidence=_evidence(
-        "mindformers.SiLU",
-        "mindformers/pynative/layers/activation.py:223",
-    ),
 )
 ```
 
-`build_mindformers_registry()` 最终把这些规则装进注册表，交给模拟器使用。
+`build_mindspore_operator_registry()` 最终把这些规则装进注册表，交给模拟器使用。
 
 ### 6.1 “算子是否保存输入”是固定的吗？
 
@@ -490,7 +470,7 @@ MindFormers    1.9.0
 [`scripts/probe_mindformers_operators.py`](../scripts/probe_mindformers_operators.py)
 
 实测结果：
-[`tests/fixtures/mindformers_operator_probe_ms2_10.json`](../tests/fixtures/mindformers_operator_probe_ms2_10.json)
+[`tests/fixtures/mindspore_deepseekv3_operator_probe_ms2_10.json`](../tests/fixtures/mindspore_deepseekv3_operator_probe_ms2_10.json)
 
 ### 7.1 一个探针 case 描述什么
 
@@ -506,10 +486,10 @@ class OperatorProbeCase:
 
 它描述：
 
-- 要真实执行哪个函数或 Cell；
+- 要真实执行哪个 primitive/function；
 - 传入哪些 Tensor；
 - 对哪些普通输入求梯度；
-- Cell 中有哪些可训练参数。
+- 作为 weight 参与求导的参数有哪些。
 
 ### 7.2 `saved_tensors_hooks` 看到了什么
 
@@ -577,7 +557,7 @@ python scripts/probe_mindformers_operators.py \
 ```python
 result = simulate_forward_liveness(
     graph,
-    build_mindformers_registry(),
+    build_mindspore_operator_registry(),
 )
 ```
 
@@ -755,14 +735,14 @@ activation bytes 中重复计算。
 
 这些测试适合当成最小可执行示例来阅读。
 
-### 11.2 规则与真实证据的一致性测试
+### 11.2 规则与真实探针的一致性测试
 
 [`tests/test_mindformers_operator_rules.py`](../tests/test_mindformers_operator_rules.py) 同时读取：
 
 - Python 中定义的规则；
 - Ascend 实测得到的 JSON fixture。
 
-对每条规则比较：
+对 45 条独立探针规则比较：
 
 ```text
 规则声明的 input/output/auxiliary selector
@@ -770,14 +750,13 @@ activation bytes 中重复计算。
 探针真实观察到的 selector
 ```
 
-同时要求：
-
-- 每条规则是 `RUNTIME_VERIFIED`；
-- 所有保存对象都在 backward 中被消费；
-- backward 正常完成；
-- 每条规则至少指向一处 MindFormers 源码。
+同时要求所有保存对象都在 backward 中被消费，并且 backward 正常完成。
 
 这条测试链防止“代码里的规则表”和“真实框架行为”悄悄漂移。
+
+DeepSeekV3 验证程序还会把整模型的每次保存标记到最内层 Cell，作为调用栈诊断。
+这些 Cell 信息不进入规则库和 liveness。forward profiler 观察到的 42 类 runtime
+API、47 类 PyNative frontend task 和 51 类 RunOp 都已完成严格目录闭包。
 
 ---
 
@@ -796,7 +775,7 @@ activation bytes 中重复计算。
 5. [`ir/liveness.py`](../src/theoretical_memory_sim/ir/liveness.py)
    带着最小图逐行推演 live、saved 和 remaining users。
 6. [`capture/operator_probe.py`](../src/theoretical_memory_sim/capture/operator_probe.py)
-   最后看规则证据是怎样真实测出来的。
+   最后看规则是怎样用真实运行校验的。
 7. [`tests/test_mindformers_operator_rules.py`](../tests/test_mindformers_operator_rules.py)
    看探针结果怎样约束规则库。
 

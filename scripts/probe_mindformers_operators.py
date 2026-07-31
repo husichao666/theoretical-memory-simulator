@@ -27,7 +27,7 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        help="Write JSON evidence here; omit to print to stdout",
+        help="Write JSON probe results here; omit to print to stdout",
     )
     args = parser.parse_args()
 
@@ -38,7 +38,7 @@ def main() -> int:
     import mindformers
 
     from theoretical_memory_sim.capture.operator_probe import (
-        build_mindformers_probe_cases,
+        build_mindspore_operator_probe_cases,
         git_commit,
         probe_saved_tensors,
     )
@@ -46,9 +46,9 @@ def main() -> int:
     ms.set_context(mode=ms.PYNATIVE_MODE, device_target="Ascend", device_id=0)
     results = [
         probe_saved_tensors(case)
-        for case in build_mindformers_probe_cases()
+        for case in build_mindspore_operator_probe_cases()
     ]
-    evidence = {
+    report = {
         "schema_version": "1.0",
         "capture_kind": "mindspore-pynative-saved-tensors-hooks",
         "captured_at": datetime.now(timezone.utc).isoformat(),
@@ -67,7 +67,7 @@ def main() -> int:
         },
         "operators": results,
     }
-    rendered = json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"
+    rendered = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(rendered, encoding="utf-8")

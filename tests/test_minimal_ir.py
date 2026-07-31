@@ -1,17 +1,24 @@
 import pytest
 
 from theoretical_memory_sim.frameworks.mindformers import (
-    MF_FUSED_RMS_NORM,
-    MF_SILU,
     MINT_ADD,
-    build_mindformers_registry,
+    OPS_RMS_NORM,
+    OPS_SWIGLU,
+    build_mindspore_operator_registry,
 )
 from theoretical_memory_sim.ir import (
+    AuxiliarySaveSpec,
+    AuxiliaryShapeKind,
+    BackwardSaveRule,
     DType,
     GraphIR,
     GraphValidationError,
     OperatorKey,
     OpSpec,
+    OperatorRuleRegistry,
+    SaveSource,
+    ShapeDimension,
+    ShapeDimensionReference,
     TensorRole,
     TensorSpec,
     simulate_forward_liveness,
@@ -47,33 +54,36 @@ def test_graph_rejects_read_before_produce():
         )
 
 
-def test_forward_liveness_releases_dead_add_result_and_keeps_silu_input():
+def test_forward_liveness_releases_dead_add_result_and_keeps_swiglu_input():
     graph = GraphIR(
         name="add-chain",
         tensors=(
-            _tensor("x", role=TensorRole.INPUT),
-            _tensor("bias", role=TensorRole.PARAMETER),
-            _tensor("residual", role=TensorRole.PARAMETER),
-            _tensor("t1"),
-            _tensor("t2"),
-            _tensor("y", role=TensorRole.OUTPUT),
+            _tensor("x", role=TensorRole.INPUT, shape=(2, 4)),
+            _tensor("bias", role=TensorRole.PARAMETER, shape=(2, 4)),
+            _tensor("residual", role=TensorRole.PARAMETER, shape=(2, 4)),
+            _tensor("t1", shape=(2, 4)),
+            _tensor("t2", shape=(2, 4)),
+            _tensor("y", role=TensorRole.OUTPUT, shape=(2, 2)),
         ),
         ops=(
             OpSpec("add-0", MINT_ADD, ("x", "bias"), ("t1",)),
             OpSpec("add-1", MINT_ADD, ("t1", "residual"), ("t2",)),
-            OpSpec("silu-0", MF_SILU, ("t2",), ("y",)),
+            OpSpec("swiglu-0", OPS_SWIGLU, ("t2",), ("y",)),
         ),
         inputs=("x", "bias", "residual"),
         outputs=("y",),
     )
 
-    result = simulate_forward_liveness(graph, build_mindformers_registry())
+    result = simulate_forward_liveness(
+        graph,
+        build_mindspore_operator_registry(),
+    )
 
     assert result.snapshots[0].released == ("x",)
     assert result.snapshots[1].released == ("t1",)
     assert result.snapshots[2].saved_for_backward == ("t2",)
     assert result.snapshots[2].live_after == ("t2", "y")
-    assert result.peak_activation_bytes == 32
+    assert result.peak_activation_bytes == 64
     assert result.peak_op_id == "add-0"
 
 
@@ -88,7 +98,7 @@ def test_fused_rms_norm_counts_runtime_observed_rstd_auxiliary():
         ops=(
             OpSpec(
                 "rms-0",
-                MF_FUSED_RMS_NORM,
+                OPS_RMS_NORM,
                 ("x", "weight"),
                 ("y",),
             ),
@@ -97,7 +107,10 @@ def test_fused_rms_norm_counts_runtime_observed_rstd_auxiliary():
         outputs=("y",),
     )
 
-    result = simulate_forward_liveness(graph, build_mindformers_registry())
+    result = simulate_forward_liveness(
+        graph,
+        build_mindspore_operator_registry(),
+    )
     snapshot = result.snapshots[0]
 
     assert snapshot.saved_for_backward == (
@@ -129,4 +142,61 @@ def test_unregistered_operator_fails_loudly():
     )
 
     with pytest.raises(UnknownOperatorRule, match="another-framework"):
-        simulate_forward_liveness(graph, build_mindformers_registry())
+        simulate_forward_liveness(
+            graph,
+            build_mindspore_operator_registry(),
+        )
+
+
+def test_expression_auxiliary_can_multiply_input_and_output_dimensions():
+    operator = OperatorKey("test", "grouped")
+    graph = GraphIR(
+        name="expression-auxiliary",
+        tensors=(
+            _tensor("x", role=TensorRole.INPUT, shape=(16, 1, 128)),
+            _tensor("routing", role=TensorRole.INPUT, shape=(16, 2)),
+            _tensor("y", role=TensorRole.OUTPUT, shape=(16, 128)),
+        ),
+        ops=(OpSpec("grouped-0", operator, ("x", "routing"), ("y",)),),
+        inputs=("x", "routing"),
+        outputs=("y",),
+    )
+    rule = BackwardSaveRule(
+        operator,
+        auxiliary_saves=(
+            AuxiliarySaveSpec(
+                name="routed",
+                shape_kind=AuxiliaryShapeKind.EXPRESSION,
+                input_index=0,
+                axes=(),
+                keepdims=False,
+                dtype=DType.FLOAT32,
+                dimensions=(
+                    ShapeDimension(
+                        factors=(
+                            ShapeDimensionReference(SaveSource.INPUT, 0, 0),
+                            ShapeDimensionReference(SaveSource.INPUT, 0, 1),
+                            ShapeDimensionReference(SaveSource.INPUT, 1, 1),
+                        ),
+                    ),
+                    ShapeDimension(
+                        factors=(
+                            ShapeDimensionReference(SaveSource.OUTPUT, 0, -1),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    result = simulate_forward_liveness(
+        graph,
+        OperatorRuleRegistry((rule,)),
+    )
+
+    assert result.snapshots[0].saved_for_backward == (
+        "grouped-0::saved::routed",
+    )
+    assert result.snapshots[0].activation_bytes_after_op == (
+        16 * 128 * 4 + 16 * 1 * 2 * 128 * 4
+    )

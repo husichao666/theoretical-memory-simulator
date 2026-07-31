@@ -43,7 +43,7 @@ class TensorRole(str, Enum):
 
 @dataclass(frozen=True)
 class OperatorKey:
-    """Stable lookup key for a framework/operator-specific backward rule."""
+    """Stable lookup key for a primitive/function backward-save rule."""
 
     framework: str
     name: str
