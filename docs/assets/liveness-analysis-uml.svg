@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="940" viewBox="0 0 1600 940" role="img" aria-labelledby="title desc">
+  <title id="title">第三层：生命周期分析 UML 依赖与结果模型图</title>
+  <desc id="desc">simulate_forward_liveness 依赖 GraphIR 与 OperatorRuleRegistry，维护四组调用内状态，返回包含多个 ForwardSnapshot 的 ForwardLiveness。</desc>
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#0f172a" flood-opacity=".09"/>
+    </filter>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#059669"/>
+    </marker>
+    <style>
+      .ui { font-family: Inter, "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "WenQuanYi Micro Hei", sans-serif; }
+      .type-name { font-size: 23px; font-weight: 750; fill: #ffffff; }
+      .kind { font-size: 12px; font-weight: 750; letter-spacing: 1.2px; }
+      .head { font-size: 13px; font-weight: 700; fill: #64748b; }
+      .field { font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .mono { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 14px; font-weight: 600; fill: #334155; }
+      .note { font-size: 14px; font-weight: 500; fill: #64748b; }
+      .relation { font-size: 14px; font-weight: 700; }
+      .state { font-size: 14px; font-weight: 700; fill: #1e40af; }
+      .line { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="940" rx="30" fill="#f8fafc"/>
+  <g class="ui">
+    <text x="54" y="54" font-size="16" font-weight="700" fill="#64748b" letter-spacing="2">第三层 · 生命周期分析 UML 依赖图</text>
+
+    <!-- Input: GraphIR -->
+    <g filter="url(#shadow)">
+      <rect x="54" y="112" width="360" height="246" rx="19" fill="#ffffff" stroke="#60a5fa" stroke-width="1.5"/>
+    </g>
+    <path d="M 74 112 H 394 Q 414 112 414 132 V 172 H 54 V 132 Q 54 112 74 112 Z" fill="#2563eb"/>
+    <rect x="78" y="130" width="86" height="24" rx="12" fill="#dbeafe"/>
+    <text x="121" y="147" text-anchor="middle" class="kind" fill="#1d4ed8">第一层输入</text>
+    <text x="184" y="151" class="type-name">GraphIR</text>
+    <text x="78" y="206" class="field">tensors</text>
+    <text x="188" y="206" class="mono">tuple[TensorSpec, ...]</text>
+    <line x1="78" y1="222" x2="390" y2="222" stroke="#e2e8f0"/>
+    <text x="78" y="254" class="field">ops</text>
+    <text x="188" y="254" class="mono">tuple[OpSpec, ...]</text>
+    <line x1="78" y1="270" x2="390" y2="270" stroke="#e2e8f0"/>
+    <text x="78" y="302" class="field">inputs / outputs</text>
+    <text x="78" y="332" class="note">提供拓扑顺序、依赖与 Tensor 字节数</text>
+
+    <!-- Input: Registry -->
+    <g filter="url(#shadow)">
+      <rect x="54" y="468" width="360" height="208" rx="19" fill="#ffffff" stroke="#a78bfa" stroke-width="1.5"/>
+    </g>
+    <path d="M 74 468 H 394 Q 414 468 414 488 V 528 H 54 V 488 Q 54 468 74 468 Z" fill="#7c3aed"/>
+    <rect x="78" y="486" width="86" height="24" rx="12" fill="#ede9fe"/>
+    <text x="121" y="503" text-anchor="middle" class="kind" fill="#6d28d9">第二层输入</text>
+    <text x="184" y="507" class="type-name">规则注册表</text>
+    <text x="78" y="566" class="field">require(operator)</text>
+    <text x="248" y="566" class="mono">-&gt; rule</text>
+    <line x1="78" y1="584" x2="390" y2="584" stroke="#e2e8f0"/>
+    <text x="78" y="616" class="note">解析 saved input / output</text>
+    <text x="78" y="646" class="note">生成算子内部 auxiliary</text>
+
+    <!-- Analyzer service -->
+    <g filter="url(#shadow)">
+      <rect x="520" y="150" width="570" height="560" rx="22" fill="#ffffff" stroke="#60a5fa" stroke-width="1.8"/>
+    </g>
+    <path d="M 542 150 H 1068 Q 1090 150 1090 172 V 220 H 520 V 172 Q 520 150 542 150 Z" fill="#2563eb"/>
+    <rect x="546" y="172" width="108" height="26" rx="13" fill="#dbeafe"/>
+    <text x="600" y="190" text-anchor="middle" class="kind" fill="#1d4ed8">分析服务</text>
+    <text x="678" y="195" class="type-name">simulate_forward_liveness</text>
+
+    <rect x="546" y="240" width="518" height="68" rx="12" fill="#eff6ff"/>
+    <text x="566" y="267" class="mono">graph: GraphIR</text>
+    <text x="566" y="294" class="mono">registry: OperatorRuleRegistry</text>
+
+    <text x="546" y="348" class="head">调用期间的局部状态</text>
+    <rect x="546" y="366" width="246" height="64" rx="12" fill="#eff6ff"/>
+    <rect x="818" y="366" width="246" height="64" rx="12" fill="#eff6ff"/>
+    <rect x="546" y="446" width="246" height="64" rx="12" fill="#eff6ff"/>
+    <rect x="818" y="446" width="246" height="64" rx="12" fill="#eff6ff"/>
+    <text x="566" y="392" class="state">remaining_users</text>
+    <text x="566" y="416" class="mono">Counter[str]</text>
+    <text x="838" y="392" class="state">live</text>
+    <text x="838" y="416" class="mono">set[str]</text>
+    <text x="566" y="472" class="state">saved</text>
+    <text x="566" y="496" class="mono">set[str]</text>
+    <text x="838" y="472" class="state">auxiliary_bytes</text>
+    <text x="838" y="496" class="mono">dict[str, int]</text>
+
+    <text x="546" y="552" class="head">服务职责</text>
+    <text x="566" y="584" class="field">① 检查输入仍然 live</text>
+    <text x="566" y="616" class="field">② 分配输出并应用保存规则</text>
+    <text x="566" y="648" class="field">③ 统计断面、释放 dead Tensor、生成快照</text>
+    <rect x="546" y="666" width="518" height="28" rx="14" fill="#dbeafe"/>
+    <text x="805" y="686" text-anchor="middle" class="mono" fill="#1d4ed8">returns ForwardLiveness</text>
+
+    <!-- Input dependencies -->
+    <path d="M 414 236 H 508" class="line" stroke="#2563eb" stroke-dasharray="7 7" marker-end="url(#arrow-blue)"/>
+    <rect x="432" y="198" width="92" height="26" rx="13" fill="#eff6ff"/>
+    <text x="478" y="216" text-anchor="middle" class="relation" fill="#1d4ed8">graph 参数</text>
+
+    <path d="M 414 572 H 476 Q 494 572 494 554 V 510 Q 494 492 510 492" class="line" stroke="#7c3aed" stroke-dasharray="7 7" marker-end="url(#arrow-violet)"/>
+    <rect x="420" y="532" width="100" height="26" rx="13" fill="#faf5ff"/>
+    <text x="470" y="550" text-anchor="middle" class="relation" fill="#6d28d9">registry 参数</text>
+
+    <!-- ForwardLiveness -->
+    <g filter="url(#shadow)">
+      <rect x="1190" y="104" width="354" height="272" rx="19" fill="#ffffff" stroke="#34d399" stroke-width="1.5"/>
+    </g>
+    <path d="M 1210 104 H 1524 Q 1544 104 1544 124 V 164 H 1190 V 124 Q 1190 104 1210 104 Z" fill="#059669"/>
+    <rect x="1214" y="122" width="78" height="24" rx="12" fill="#d1fae5"/>
+    <text x="1253" y="139" text-anchor="middle" class="kind" fill="#047857">返回值</text>
+    <text x="1310" y="143" class="type-name">ForwardLiveness</text>
+    <text x="1214" y="202" class="field">snapshots</text>
+    <text x="1214" y="228" class="mono">tuple[ForwardSnapshot, ...]</text>
+    <line x1="1214" y1="246" x2="1520" y2="246" stroke="#e2e8f0"/>
+    <text x="1214" y="278" class="field">peak_activation_bytes</text>
+    <text x="1452" y="278" class="mono">int</text>
+    <text x="1214" y="324" class="field">peak_op_id</text>
+    <text x="1372" y="324" class="mono">str | None</text>
+
+    <path d="M 1090 270 H 1178" class="line" stroke="#059669" marker-end="url(#arrow-green)"/>
+    <rect x="1104" y="232" width="74" height="26" rx="13" fill="#d1fae5"/>
+    <text x="1141" y="250" text-anchor="middle" class="relation" fill="#047857">返回</text>
+
+    <!-- ForwardSnapshot -->
+    <g filter="url(#shadow)">
+      <rect x="1130" y="514" width="414" height="346" rx="19" fill="#ffffff" stroke="#34d399" stroke-width="1.5"/>
+    </g>
+    <path d="M 1150 514 H 1524 Q 1544 514 1544 534 V 574 H 1130 V 534 Q 1130 514 1150 514 Z" fill="#059669"/>
+    <rect x="1154" y="532" width="84" height="24" rx="12" fill="#d1fae5"/>
+    <text x="1196" y="549" text-anchor="middle" class="kind" fill="#047857">快照对象</text>
+    <text x="1258" y="553" class="type-name">ForwardSnapshot</text>
+
+    <text x="1154" y="612" class="field">op_id</text>
+    <text x="1358" y="612" class="mono">str</text>
+    <line x1="1154" y1="628" x2="1520" y2="628" stroke="#e2e8f0"/>
+    <text x="1154" y="660" class="field">allocated / released</text>
+    <text x="1358" y="660" class="mono">tuple[str, ...]</text>
+    <line x1="1154" y1="676" x2="1520" y2="676" stroke="#e2e8f0"/>
+    <text x="1154" y="708" class="field">saved_for_backward</text>
+    <text x="1358" y="708" class="mono">tuple[str, ...]</text>
+    <line x1="1154" y1="724" x2="1520" y2="724" stroke="#e2e8f0"/>
+    <text x="1154" y="756" class="field">live_after</text>
+    <text x="1358" y="756" class="mono">tuple[str, ...]</text>
+    <line x1="1154" y1="772" x2="1520" y2="772" stroke="#e2e8f0"/>
+    <text x="1154" y="804" class="field">activation_bytes_during_op</text>
+    <text x="1466" y="804" class="mono">int</text>
+    <text x="1154" y="838" class="field">activation_bytes_after_op</text>
+    <text x="1466" y="838" class="mono">int</text>
+
+    <!-- Output composition -->
+    <path d="M 1367 376 V 490" class="line" stroke="#059669"/>
+    <path d="M 1367 388 l 10 10 l -10 10 l -10 -10 Z" fill="#059669"/>
+    <path d="M 1367 408 V 502" class="line" stroke="#059669" marker-end="url(#arrow-green)"/>
+    <rect x="1392" y="428" width="124" height="28" rx="14" fill="#d1fae5"/>
+    <text x="1454" y="447" text-anchor="middle" class="relation" fill="#047857">包含 0..* 个</text>
+
+    <text x="800" y="908" text-anchor="middle" font-size="15" font-weight="650" fill="#475569">
+      虚线表示输入依赖　·　绿色实线表示返回值与结果对象的组合
+    </text>
+  </g>
+</svg>

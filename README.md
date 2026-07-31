@@ -45,7 +45,9 @@ DMA 性能；它回答的是：
 6. [模块接口定义](docs/06-interfaces.md)
 7. [验证与测试方案](docs/07-validation-and-testing.md)
 8. [实施路线](docs/08-implementation-roadmap.md)
-9. [接口骨架](src/theoretical_memory_sim/contracts.py)
+9. [最小 IR 与 MindFormers 算子规则](docs/10-minimal-ir-and-operator-rules.md)
+10. [最小 IR：架构与代码走读](docs/11-minimal-ir-architecture-and-code-walkthrough.md)
+11. [接口骨架](src/theoretical_memory_sim/contracts.py)
 
 ## 最小主链
 
@@ -69,6 +71,35 @@ memory(rank, event)
 
 ## 当前状态
 
-当前仓库是设计与接口契约仓。`src/theoretical_memory_sim/contracts.py` 提供可执行的数据结构和协议骨架，
-用于验证文档中的模块边界；尚未实现完整模拟器。
+当前仓库保留完整设计与接口契约，并实现了第一条最小闭环：
 
+```text
+GraphIR
+  + MindFormers OperatorRuleRegistry
+  → Forward Liveness
+  → allocate / save / release / live 快照
+```
+
+当前实现包括：
+
+- 框架无关的 `TensorSpec + OpSpec + GraphIR`；
+- Graph 引用、single-producer 和拓扑顺序校验；
+- 框架无关的反向保存规则模型与严格注册表；
+- 基于真实 MindSpore `saved_tensors_hooks` 证据的首批 MindFormers 规则；
+- forward activation liveness 扫描和峰值统计。
+
+运行测试：
+
+```bash
+python -m pytest -q
+```
+
+在具备 MindSpore 2.10、MindFormers 1.9 和 Ascend 的环境中，可重新采集算子规则证据：
+
+```bash
+python scripts/probe_mindformers_operators.py \
+  --device-id 4 \
+  --output operator-probe.json
+```
+
+完整 backward 生命周期、Tensor/Storage 分离、并行与重计算策略仍属于后续实现。

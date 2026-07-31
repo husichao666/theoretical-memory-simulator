@@ -1,0 +1,132 @@
+import pytest
+
+from theoretical_memory_sim.frameworks.mindformers import (
+    MF_FUSED_RMS_NORM,
+    MF_SILU,
+    MINT_ADD,
+    build_mindformers_registry,
+)
+from theoretical_memory_sim.ir import (
+    DType,
+    GraphIR,
+    GraphValidationError,
+    OperatorKey,
+    OpSpec,
+    TensorRole,
+    TensorSpec,
+    simulate_forward_liveness,
+)
+from theoretical_memory_sim.ir.operator_rules import UnknownOperatorRule
+
+
+def _tensor(
+    tensor_id: str,
+    *,
+    role: TensorRole = TensorRole.ACTIVATION,
+    shape: tuple[int, ...] = (2, 2),
+    dtype: DType = DType.FLOAT32,
+) -> TensorSpec:
+    return TensorSpec(tensor_id, shape, dtype, role)
+
+
+def test_tensor_size_is_shape_times_dtype_width():
+    tensor = _tensor("x", shape=(2, 4), dtype=DType.BFLOAT16)
+
+    assert tensor.numel == 8
+    assert tensor.nbytes == 16
+
+
+def test_graph_rejects_read_before_produce():
+    with pytest.raises(GraphValidationError, match="before it is produced"):
+        GraphIR(
+            name="invalid",
+            tensors=(_tensor("x"), _tensor("y"), _tensor("z")),
+            ops=(OpSpec("add", MINT_ADD, ("z", "x"), ("y",)),),
+            inputs=("x",),
+            outputs=("y",),
+        )
+
+
+def test_forward_liveness_releases_dead_add_result_and_keeps_silu_input():
+    graph = GraphIR(
+        name="add-chain",
+        tensors=(
+            _tensor("x", role=TensorRole.INPUT),
+            _tensor("bias", role=TensorRole.PARAMETER),
+            _tensor("residual", role=TensorRole.PARAMETER),
+            _tensor("t1"),
+            _tensor("t2"),
+            _tensor("y", role=TensorRole.OUTPUT),
+        ),
+        ops=(
+            OpSpec("add-0", MINT_ADD, ("x", "bias"), ("t1",)),
+            OpSpec("add-1", MINT_ADD, ("t1", "residual"), ("t2",)),
+            OpSpec("silu-0", MF_SILU, ("t2",), ("y",)),
+        ),
+        inputs=("x", "bias", "residual"),
+        outputs=("y",),
+    )
+
+    result = simulate_forward_liveness(graph, build_mindformers_registry())
+
+    assert result.snapshots[0].released == ("x",)
+    assert result.snapshots[1].released == ("t1",)
+    assert result.snapshots[2].saved_for_backward == ("t2",)
+    assert result.snapshots[2].live_after == ("t2", "y")
+    assert result.peak_activation_bytes == 32
+    assert result.peak_op_id == "add-0"
+
+
+def test_fused_rms_norm_counts_runtime_observed_rstd_auxiliary():
+    graph = GraphIR(
+        name="rms-norm",
+        tensors=(
+            _tensor("x", role=TensorRole.INPUT, shape=(2, 4)),
+            _tensor("weight", role=TensorRole.PARAMETER, shape=(4,)),
+            _tensor("y", role=TensorRole.OUTPUT, shape=(2, 4)),
+        ),
+        ops=(
+            OpSpec(
+                "rms-0",
+                MF_FUSED_RMS_NORM,
+                ("x", "weight"),
+                ("y",),
+            ),
+        ),
+        inputs=("x", "weight"),
+        outputs=("y",),
+    )
+
+    result = simulate_forward_liveness(graph, build_mindformers_registry())
+    snapshot = result.snapshots[0]
+
+    assert snapshot.saved_for_backward == (
+        "x",
+        "weight",
+        "rms-0::saved::rstd",
+    )
+    assert snapshot.activation_bytes_after_op == 72
+    assert result.peak_activation_bytes == 72
+
+
+def test_unregistered_operator_fails_loudly():
+    graph = GraphIR(
+        name="unknown-op",
+        tensors=(
+            _tensor("x", role=TensorRole.INPUT),
+            _tensor("y", role=TensorRole.OUTPUT),
+        ),
+        ops=(
+            OpSpec(
+                "mystery-0",
+                OperatorKey("another-framework", "mystery"),
+                ("x",),
+                ("y",),
+            ),
+        ),
+        inputs=("x",),
+        outputs=("y",),
+    )
+
+    with pytest.raises(UnknownOperatorRule, match="another-framework"):
+        simulate_forward_liveness(graph, build_mindformers_registry())

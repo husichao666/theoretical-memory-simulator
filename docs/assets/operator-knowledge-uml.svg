@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1120" viewBox="0 0 1600 1120" role="img" aria-labelledby="title desc">
+  <title id="title">第二层：算子知识 UML 类图</title>
+  <desc id="desc">OperatorRuleRegistry 聚合 BackwardSaveRule；规则组合 OperatorKey、SavedTensorSelector、AuxiliarySaveSpec 和可选的 RuleEvidence。</desc>
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#0f172a" flood-opacity=".09"/>
+    </filter>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#7c3aed"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+    </marker>
+    <style>
+      .ui { font-family: Inter, "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", "WenQuanYi Micro Hei", sans-serif; }
+      .type-name { font-size: 24px; font-weight: 750; fill: #ffffff; }
+      .kind { font-size: 12px; font-weight: 750; letter-spacing: 1.2px; }
+      .head { font-size: 13px; font-weight: 700; fill: #64748b; }
+      .field { font-size: 15px; font-weight: 700; fill: #0f172a; }
+      .mono { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 14px; font-weight: 600; fill: #334155; }
+      .note { font-size: 14px; font-weight: 500; fill: #64748b; }
+      .relation { font-size: 14px; font-weight: 700; fill: #4c1d95; }
+      .small-title { font-size: 19px; font-weight: 750; fill: #0f172a; }
+      .line { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="1120" rx="30" fill="#f8fafc"/>
+  <g class="ui">
+    <text x="54" y="54" font-size="16" font-weight="700" fill="#64748b" letter-spacing="2">第二层 · 算子知识 UML 类图</text>
+
+    <!-- Registry -->
+    <g filter="url(#shadow)">
+      <rect x="470" y="78" width="660" height="244" rx="20" fill="#ffffff" stroke="#a78bfa" stroke-width="1.5"/>
+    </g>
+    <path d="M 490 78 H 1110 Q 1130 78 1130 98 V 138 H 470 V 98 Q 470 78 490 78 Z" fill="#7c3aed"/>
+    <rect x="494" y="96" width="112" height="24" rx="12" fill="#ede9fe"/>
+    <text x="550" y="113" text-anchor="middle" class="kind" fill="#6d28d9">聚合根</text>
+    <text x="628" y="117" class="type-name">OperatorRuleRegistry</text>
+    <text x="1098" y="114" text-anchor="end" font-size="14" font-weight="600" fill="#ede9fe">严格规则查询入口</text>
+
+    <rect x="494" y="154" width="612" height="30" rx="8" fill="#faf5ff"/>
+    <text x="512" y="174" class="head">字段 / 方法</text>
+    <text x="766" y="174" class="head">签名</text>
+    <line x1="494" y1="218" x2="1106" y2="218" stroke="#e2e8f0"/>
+    <line x1="494" y1="258" x2="1106" y2="258" stroke="#e2e8f0"/>
+    <text x="512" y="209" class="field">_rules</text>
+    <text x="766" y="209" class="mono">dict[OperatorKey, BackwardSaveRule]</text>
+    <text x="512" y="249" class="field">register</text>
+    <text x="766" y="249" class="mono">(rule) -&gt; None</text>
+    <text x="512" y="289" class="field">require / rules</text>
+    <text x="766" y="289" class="mono">key -&gt; rule / tuple[rule, ...]</text>
+
+    <!-- Registry composition -->
+    <path d="M 800 322 V 362" class="line" stroke="#7c3aed"/>
+    <path d="M 800 332 l 10 10 l -10 10 l -10 -10 Z" fill="#7c3aed"/>
+    <path d="M 800 352 V 382" class="line" stroke="#7c3aed" marker-end="url(#arrow-violet)"/>
+    <rect x="832" y="335" width="170" height="28" rx="14" fill="#ede9fe"/>
+    <text x="917" y="354" text-anchor="middle" class="relation">聚合 0..* 条规则</text>
+
+    <!-- BackwardSaveRule -->
+    <g filter="url(#shadow)">
+      <rect x="370" y="392" width="860" height="322" rx="20" fill="#ffffff" stroke="#a78bfa" stroke-width="1.5"/>
+    </g>
+    <path d="M 390 392 H 1210 Q 1230 392 1230 412 V 452 H 370 V 412 Q 370 392 390 392 Z" fill="#7c3aed"/>
+    <rect x="394" y="410" width="112" height="24" rx="12" fill="#ede9fe"/>
+    <text x="450" y="427" text-anchor="middle" class="kind" fill="#6d28d9">规则对象</text>
+    <text x="528" y="431" class="type-name">BackwardSaveRule</text>
+    <text x="1198" y="428" text-anchor="end" font-size="14" font-weight="600" fill="#ede9fe">描述一个算子的反向保存需求</text>
+
+    <rect x="394" y="468" width="812" height="30" rx="8" fill="#faf5ff"/>
+    <text x="412" y="488" class="head">字段 / 方法</text>
+    <text x="664" y="488" class="head">类型</text>
+    <text x="1044" y="488" class="head">关系</text>
+
+    <line x1="394" y1="534" x2="1206" y2="534" stroke="#e2e8f0"/>
+    <line x1="394" y1="576" x2="1206" y2="576" stroke="#e2e8f0"/>
+    <line x1="394" y1="618" x2="1206" y2="618" stroke="#e2e8f0"/>
+    <line x1="394" y1="660" x2="1206" y2="660" stroke="#e2e8f0"/>
+
+    <text x="412" y="525" class="field">operator</text>
+    <text x="664" y="525" class="mono">OperatorKey</text>
+    <text x="1044" y="525" class="note">恰好 1 个</text>
+
+    <text x="412" y="567" class="field">saved_tensors</text>
+    <text x="664" y="567" class="mono">tuple[SavedTensorSelector, ...]</text>
+    <text x="1044" y="567" class="note">0..* 个</text>
+
+    <text x="412" y="609" class="field">auxiliary_saves</text>
+    <text x="664" y="609" class="mono">tuple[AuxiliarySaveSpec, ...]</text>
+    <text x="1044" y="609" class="note">0..* 个</text>
+
+    <text x="412" y="651" class="field">evidence</text>
+    <text x="664" y="651" class="mono">RuleEvidence | None</text>
+    <text x="1044" y="651" class="note">0..1 个</text>
+
+    <rect x="394" y="674" width="812" height="25" rx="12.5" fill="#faf5ff"/>
+    <text x="412" y="692" class="field">resolve_tensor_ids(op)</text>
+    <text x="664" y="692" class="mono">OpSpec -&gt; tuple[str, ...]</text>
+    <text x="1044" y="692" class="note">把位置选择器解析为 Tensor ID</text>
+
+    <!-- Dependency fan-out -->
+    <path d="M 486 714 V 768 H 198 V 808" class="line" stroke="#64748b" marker-end="url(#arrow-slate)"/>
+    <path d="M 696 714 V 808" class="line" stroke="#7c3aed" marker-end="url(#arrow-violet)"/>
+    <path d="M 904 714 V 768 H 994 V 808" class="line" stroke="#7c3aed" marker-end="url(#arrow-violet)"/>
+    <path d="M 1114 714 V 768 H 1370 V 808" class="line" stroke="#7c3aed" marker-end="url(#arrow-violet)"/>
+
+    <!-- OperatorKey -->
+    <g filter="url(#shadow)">
+      <rect x="40" y="818" width="316" height="238" rx="18" fill="#ffffff" stroke="#94a3b8"/>
+    </g>
+    <rect x="64" y="840" width="100" height="24" rx="12" fill="#f1f5f9"/>
+    <text x="114" y="857" text-anchor="middle" class="kind" fill="#475569">来自第一层</text>
+    <text x="64" y="898" class="small-title">OperatorKey</text>
+    <text x="64" y="929" class="note">定位框架、算子和执行变体</text>
+    <line x1="64" y1="948" x2="332" y2="948" stroke="#e2e8f0"/>
+    <text x="64" y="978" class="field">framework</text>
+    <text x="174" y="978" class="mono">str</text>
+    <text x="64" y="1008" class="field">name</text>
+    <text x="174" y="1008" class="mono">str</text>
+    <text x="64" y="1038" class="field">variant</text>
+    <text x="174" y="1038" class="mono">str = "pynative"</text>
+
+    <!-- SavedTensorSelector -->
+    <g filter="url(#shadow)">
+      <rect x="384" y="818" width="336" height="238" rx="18" fill="#ffffff" stroke="#c4b5fd"/>
+    </g>
+    <rect x="408" y="840" width="92" height="24" rx="12" fill="#ede9fe"/>
+    <text x="454" y="857" text-anchor="middle" class="kind" fill="#6d28d9">值对象</text>
+    <text x="408" y="898" class="small-title">SavedTensorSelector</text>
+    <text x="408" y="929" class="note">按输入 / 输出位置选择保存对象</text>
+    <line x1="408" y1="948" x2="696" y2="948" stroke="#e2e8f0"/>
+    <text x="408" y="978" class="field">source</text>
+    <text x="504" y="978" class="mono">SaveSource</text>
+    <text x="408" y="1008" class="field">index</text>
+    <text x="504" y="1008" class="mono">int</text>
+    <rect x="408" y="1022" width="112" height="22" rx="11" fill="#faf5ff"/>
+    <rect x="528" y="1022" width="120" height="22" rx="11" fill="#faf5ff"/>
+    <text x="464" y="1038" text-anchor="middle" class="kind" fill="#6d28d9">INPUT</text>
+    <text x="588" y="1038" text-anchor="middle" class="kind" fill="#6d28d9">OUTPUT</text>
+
+    <!-- AuxiliarySaveSpec -->
+    <g filter="url(#shadow)">
+      <rect x="748" y="818" width="442" height="238" rx="18" fill="#ffffff" stroke="#c4b5fd"/>
+    </g>
+    <rect x="772" y="840" width="92" height="24" rx="12" fill="#ede9fe"/>
+    <text x="818" y="857" text-anchor="middle" class="kind" fill="#6d28d9">值对象</text>
+    <text x="772" y="898" class="small-title">AuxiliarySaveSpec</text>
+    <text x="772" y="929" class="note">描述图输出之外的内部保存量</text>
+    <line x1="772" y1="948" x2="1166" y2="948" stroke="#e2e8f0"/>
+    <text x="772" y="978" class="field">name / input_index</text>
+    <text x="982" y="978" class="mono">str / int</text>
+    <text x="772" y="1008" class="field">axes / keepdims</text>
+    <text x="982" y="1008" class="mono">tuple[int] / bool</text>
+    <text x="772" y="1038" class="field">shape_kind / dtype</text>
+    <text x="982" y="1038" class="mono">AuxiliaryShapeKind / DType</text>
+
+    <!-- RuleEvidence -->
+    <g filter="url(#shadow)">
+      <rect x="1218" y="818" width="342" height="238" rx="18" fill="#ffffff" stroke="#c4b5fd"/>
+    </g>
+    <rect x="1242" y="840" width="92" height="24" rx="12" fill="#ede9fe"/>
+    <text x="1288" y="857" text-anchor="middle" class="kind" fill="#6d28d9">证据对象</text>
+    <text x="1242" y="898" class="small-title">RuleEvidence</text>
+    <text x="1242" y="929" class="note">记录规则可信度与来源</text>
+    <line x1="1242" y1="948" x2="1536" y2="948" stroke="#e2e8f0"/>
+    <text x="1242" y="978" class="field">level</text>
+    <text x="1342" y="978" class="mono">EvidenceLevel</text>
+    <text x="1242" y="1008" class="field">probe / version</text>
+    <text x="1390" y="1008" class="mono">str</text>
+    <text x="1242" y="1038" class="field">source / note</text>
+    <text x="1390" y="1038" class="mono">tuple[str] / str</text>
+
+    <text x="800" y="1092" text-anchor="middle" font-size="15" font-weight="650" fill="#475569">
+      紫色实线表示规则对象的字段组合　·　灰色表示复用第一层类型
+    </text>
+  </g>
+</svg>
