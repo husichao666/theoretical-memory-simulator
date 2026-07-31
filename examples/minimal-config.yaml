@@ -1,0 +1,58 @@
+schema_version: "1.0"
+
+parallel:
+  dp_replicate: 1
+  dp_shard: 2
+  tp: 2
+  pp: 2
+  cp: 1
+  ep: 1
+  sequence_parallel: true
+  layers_per_stage: [4, 4]
+  virtual_pipeline_chunks: 1
+  fsdp_prefetch_depth: 1
+  reshard_after_forward: default
+
+schedule:
+  name: one_f_one_b
+  microbatches: 4
+  gradient_accumulation_steps: 4
+
+recompute:
+  mode: selective
+  regions:
+    - id: attention-layers
+      layer_ids: [layer-1, layer-2, layer-5, layer-6]
+      op_selectors: [flash_attention]
+      replay_communication: false
+
+swap:
+  enabled: true
+  targets: [activation_saved]
+  mode: optimistic
+  prefetch_distance: 1
+  host_capacity_bytes: 137438953472
+
+offload:
+  parameters: false
+  gradients: false
+  optimizer_states: false
+
+optimizer:
+  name: adamw
+  parameter_bytes_per_element: 2
+  gradient_bytes_per_element: 4
+  state_bytes_per_element: 12
+  workspace_bytes: 0
+
+hardware:
+  device_capacity_bytes: 68719476736
+  host_capacity_bytes: 137438953472
+  communication_reserve_bytes: 419430400
+  framework_reserve_bytes: 0
+
+allocator:
+  name: aligned
+  block_size: 512
+  fragmentation_rate: 0.0
+
